@@ -113,6 +113,7 @@ MIT License
 ## 第三者ライセンス/依存関係
 - NVIDIA NVENC SDK を使用します（SDK 自体は同梱しません。入手と利用は NVIDIA の EULA に従ってください）
 - YukkuriMovieMaker v4 本体は同梱しません（本体の配布・利用は YMM4 の規約に従ってください）
+- 並列描画・静止フレームスキップ・アイテム描画キャッシュの手法において、[YMM4-FastVideoEncoder](https://github.com/namakemono-san/YMM4-FastVideoEncoder)（MIT License）を参考にしています。詳細は `THIRD_PARTY_NOTICES.txt` を参照してください。
 
 ## 作者
 たるたる [@tarutaru247](https://x.com/tarutaru247)
