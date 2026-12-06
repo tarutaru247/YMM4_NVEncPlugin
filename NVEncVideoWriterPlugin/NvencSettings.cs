@@ -61,6 +61,13 @@ public sealed class NvencPluginSettings : SettingsBase<NvencPluginSettings>
     }
     private bool _enableStaticFrameSkip = true;
 
+    public bool EnableItemRenderCache
+    {
+        get => _enableItemRenderCache;
+        set => Set(ref _enableItemRenderCache, value);
+    }
+    private bool _enableItemRenderCache;
+
     public bool EnableDebugLog
     {
         get => _enableDebugLog;
@@ -95,6 +102,7 @@ public sealed class NvencPluginSettings : SettingsBase<NvencPluginSettings>
         HevcAsync = HevcAsync,
         EnableParallelRender = EnableParallelRender,
         EnableStaticFrameSkip = EnableStaticFrameSkip,
+        EnableItemRenderCache = EnableItemRenderCache,
         EnableDebugLog = EnableDebugLog,
         UseCommandLine = UseCommandLine,
         CommandLine = CommandLine,
@@ -110,6 +118,7 @@ internal sealed class NvencSettings
     public bool HevcAsync { get; set; } = true;
     public bool EnableParallelRender { get; set; } = true;
     public bool EnableStaticFrameSkip { get; set; } = true;
+    public bool EnableItemRenderCache { get; set; }
     public bool EnableDebugLog { get; set; }
     public bool UseCommandLine { get; set; }
     public string CommandLine { get; set; } = string.Empty;

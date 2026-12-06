@@ -326,14 +326,14 @@ internal sealed class StaticFrameDetector
         return true;
     }
 
-    private static bool IsDeterministicEffect(IVideoEffect effect)
+    internal static bool IsDeterministicEffect(IVideoEffect effect)
     {
         return effect.GetType().FullName is { } fullName
             && DeterministicStandardEffects.Contains(fullName)
             && (effect is not Animatable animatable || HasOnlyDeterministicBrushes(animatable));
     }
 
-    private static bool HasOnlyDeterministicBrushes(Animatable animatable)
+    internal static bool HasOnlyDeterministicBrushes(Animatable animatable)
     {
         foreach (var child in YmmInternals.GetAnimatables(animatable))
         {

@@ -67,6 +67,7 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
     private readonly ParallelRenderPlanner.Plan _plan;
     private readonly PluginLaneDispatcher _lanes;
     private readonly StaticFrameDetector? _staticFrameDetector;
+    private readonly bool _enableItemRenderCache;
     private readonly int _width;
     private readonly int _height;
     private readonly int _totalFrames;
@@ -93,6 +94,8 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
     private ID3D11Texture2D? _fallbackTexture;
     private readonly Stopwatch _stopwatch = Stopwatch.StartNew();
     private long _skippedFrames;
+    private long _cacheHits;
+    private long _cacheBakes;
     private bool _disposed;
 
     public VideoFileWriterSupportedStreams SupportedStreams => VideoFileWriterSupportedStreams.Audio;
@@ -101,13 +104,15 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
         NvencVideoFileWriter innerWriter,
         Scene scene,
         ParallelRenderPlanner.Plan plan,
-        bool enableStaticFrameSkip)
+        bool enableStaticFrameSkip,
+        bool enableItemRenderCache)
     {
         _innerWriter = innerWriter;
         _scene = scene;
         _plan = plan;
         _lanes = new PluginLaneDispatcher(plan.PluginLaneFlags);
         _staticFrameDetector = enableStaticFrameSkip ? new StaticFrameDetector(scene) : null;
+        _enableItemRenderCache = enableItemRenderCache;
         _width = scene.Width;
         _height = scene.Height;
         _totalFrames = plan.End - plan.Start;
@@ -217,10 +222,12 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
             _innerWriter.Dispose();
             _stopwatch.Stop();
             var skipped = Interlocked.Read(ref _skippedFrames);
+            var cacheHits = Interlocked.Read(ref _cacheHits);
+            var cacheBakes = Interlocked.Read(ref _cacheBakes);
             var elapsedSec = _stopwatch.Elapsed.TotalSeconds;
             var effFps = elapsedSec > 0 ? _totalFrames / elapsedSec : 0;
             Log.Default.Write(
-                $"[NVEncPlugin] 高速モード完了: frames={_totalFrames} skipped={skipped} time={elapsedSec:F2}s ({effFps:F1} fps)");
+                $"[NVEncPlugin] 高速モード完了: frames={_totalFrames} skipped={skipped} cacheHits={cacheHits} cacheBakes={cacheBakes} time={elapsedSec:F2}s ({effFps:F1} fps)");
         }
         finally
         {
@@ -346,6 +353,7 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
         GraphicsDevices? devices = null;
         IGraphicsDevicesAndContext? context = null;
         ITimelineSource? ownedSource = null;
+        ItemRenderCache? itemCache = null;
         ID2D1Bitmap1? target = null;
         IDXGISurface? targetSurface = null;
         ID3D11Texture2D? targetTexture = null;
@@ -412,6 +420,8 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
                                 throw new InvalidOperationException("並列描画用のタイムラインソースを作成できませんでした。");
                             }
 
+                            itemCache = _enableItemRenderCache ? new ItemRenderCache(_width, _height) : null;
+
                             target = context.DeviceContext.CreateNotInitializedBitmap(_width, _height, BitmapOptions.Target | BitmapOptions.CannotDraw);
                             targetSurface = target.Surface;
                             targetTexture = targetSurface.QueryInterface<ID3D11Texture2D>();
@@ -427,6 +437,7 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
                         }
 
                         ownedSource.Update(timelineVideoInfo.GetTimeFrom(frame), TimelineSourceUsage.Exporting);
+                        itemCache?.Attach(ownedSource);
                         ParallelRenderPlanner.Draw(context!.DeviceContext, target!, ownedSource, _origin);
 
                         var mutex = openedMutexes![slotIndex]!;
@@ -497,6 +508,13 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
             targetTexture?.Dispose();
             targetSurface?.Dispose();
             target?.Dispose();
+            if (itemCache is not null)
+            {
+                Interlocked.Add(ref _cacheHits, itemCache.Hits);
+                Interlocked.Add(ref _cacheBakes, itemCache.Bakes);
+                itemCache.Dispose();
+            }
+
             if (ownedSource is not null)
             {
                 lock (_lanes.SourceLock)

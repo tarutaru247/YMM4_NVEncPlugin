@@ -6,6 +6,7 @@ using System.Windows;
 using YukkuriMovieMaker.Commons;
 using YukkuriMovieMaker.Player.Video;
 using YukkuriMovieMaker.Plugin;
+using YukkuriMovieMaker.Plugin.Effects;
 using YukkuriMovieMaker.Project;
 using YukkuriMovieMaker.Project.Items;
 using YukkuriMovieMaker.Settings;
@@ -14,12 +15,20 @@ namespace NVEncVideoWriterPlugin.Parallel;
 
 internal static class YmmInternals
 {
+    internal readonly record struct TimelineResourceEntry(
+        IVideoItem Item,
+        ISource Source,
+        IGraphicsDevicesAndContext Devices,
+        object EffectedItemSource,
+        int ParentEffectCount);
+
     private const string MainViewModelTypeName = "YukkuriMovieMaker.ViewModels.MainViewModel";
     private const string MainModelTypeName = "YukkuriMovieMaker.Project.MainModel";
     private const string CommandLineEncoderTypeName = "YukkuriMovieMaker.CommandLine.CommandLineEncoder";
     private const string CharacterSettingsTypeName = "YukkuriMovieMaker.Settings.CharacterSettings";
     private const string TimelineSourceTypeName = "YukkuriMovieMaker.Player.Video.TimelineSource";
     private const string EffectedItemSourceTypeName = "YukkuriMovieMaker.Player.Video.EffectedItemSource";
+    private const string SourceOutputTypeName = "YukkuriMovieMaker.Player.Video.SourceOutput";
     private const string TachieSourceTypeName = "YukkuriMovieMaker.Player.Video.Items.TachieSource";
     private const string SimpleTachieSourceTypeName = "YukkuriMovieMaker.Plugin.Tachie.SimpleTachie.SimpleTachieSource";
     private const string PsdTachieSourceTypeName = "YukkuriMovieMaker.Plugin.Tachie.Psd.PsdTachieSource";
@@ -58,8 +67,14 @@ internal static class YmmInternals
 
     private static readonly FieldInfo? TimelineResourcesField =
         YmmAssembly.GetType(TimelineSourceTypeName)?.GetField("timelineResources", BindingFlags.NonPublic | BindingFlags.Instance);
-    private static readonly FieldInfo? EffectedItemSourceField =
-        YmmAssembly.GetType(EffectedItemSourceTypeName)?.GetField("source", BindingFlags.NonPublic | BindingFlags.Instance);
+    private static readonly PropertyInfo? EffectedItemSourceProp =
+        YmmAssembly.GetType(EffectedItemSourceTypeName)?.GetProperty("Source", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
+    private static readonly FieldInfo? EffectedItemDevicesField =
+        YmmAssembly.GetType(EffectedItemSourceTypeName)?.GetField("devices", BindingFlags.NonPublic | BindingFlags.Instance);
+    private static readonly PropertyInfo? EffectedItemParentEffectsProp =
+        YmmAssembly.GetType(EffectedItemSourceTypeName)?.GetProperty("ParentEffects", BindingFlags.Public | BindingFlags.Instance);
+    private static readonly PropertyInfo? SourceOutputDrawingEffectProp =
+        YmmAssembly.GetType(SourceOutputTypeName)?.GetProperty("DrawingEffect", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance);
     private static readonly FieldInfo? TachieSourceInnerField =
         YmmAssembly.GetType(TachieSourceTypeName)?.GetField("source", BindingFlags.NonPublic | BindingFlags.Instance);
 
@@ -131,7 +146,7 @@ internal static class YmmInternals
     public static Dictionary<IVideoItem, ISource> CollectItemSources(ITimelineSource timelineSource)
     {
         var result = new Dictionary<IVideoItem, ISource>();
-        if (TimelineResourcesField is null || EffectedItemSourceField is null)
+        if (TimelineResourcesField is null || EffectedItemSourceProp is null)
         {
             return result;
         }
@@ -150,7 +165,7 @@ internal static class YmmInternals
         {
             if (entry.Key is IVideoItem item && entry.Value is not null)
             {
-                if (EffectedItemSourceField.GetValue(entry.Value) is ISource source)
+                if (EffectedItemSourceProp.GetValue(entry.Value) is ISource source)
                 {
                     result[item] = source;
                 }
@@ -158,6 +173,127 @@ internal static class YmmInternals
         }
 
         return result;
+    }
+
+    public static IEnumerable<TimelineResourceEntry> EnumerateTimelineResources(ITimelineSource timelineSource)
+    {
+        if (TimelineResourcesField is null || EffectedItemSourceProp is null || EffectedItemDevicesField is null)
+        {
+            yield break;
+        }
+
+        if (timelineSource.GetType().FullName != TimelineSourceTypeName)
+        {
+            yield break;
+        }
+
+        if (TimelineResourcesField.GetValue(timelineSource) is not IDictionary resources)
+        {
+            yield break;
+        }
+
+        foreach (DictionaryEntry entry in resources)
+        {
+            if (entry.Key is not IVideoItem item || entry.Value is null)
+            {
+                continue;
+            }
+
+            if (EffectedItemSourceProp.GetValue(entry.Value) is not ISource source)
+            {
+                continue;
+            }
+
+            if (EffectedItemDevicesField.GetValue(entry.Value) is not IGraphicsDevicesAndContext devices)
+            {
+                continue;
+            }
+
+            var parentCount = GetParentEffectCount(entry.Value);
+            yield return new TimelineResourceEntry(item, source, devices, entry.Value, parentCount);
+        }
+    }
+
+    public static int GetParentEffectCount(object effectedItemSource)
+    {
+        return EffectedItemParentEffectsProp?.GetValue(effectedItemSource) is ICollection parentEffects
+            ? parentEffects.Count
+            : 0;
+    }
+
+    public static bool TryReplaceSourceOutputDrawingEffect(ISourceOutput output, IVideoEffectProcessor replacement)
+    {
+        if (output.GetType().FullName != SourceOutputTypeName)
+        {
+            return false;
+        }
+
+        if (SourceOutputDrawingEffectProp?.GetSetMethod(true) is { } setter)
+        {
+            setter.Invoke(output, [replacement]);
+            return true;
+        }
+
+        return false;
+    }
+
+    public static bool TryGetTachieStateHash(ISource source, out long stateHash)
+    {
+        stateHash = 0;
+        if (TachieSourceInnerField is null || source.GetType().FullName != TachieSourceTypeName)
+        {
+            return false;
+        }
+
+        var inner = TachieSourceInnerField.GetValue(source);
+        if (inner is null)
+        {
+            stateHash = 1;
+            return true;
+        }
+
+        var type = inner.GetType();
+        switch (type.FullName)
+        {
+            case SimpleTachieSourceTypeName:
+            {
+                if (!TryGetPrivateField(type, inner, "videoSource", out var videoSource) || videoSource is not null)
+                {
+                    return false;
+                }
+
+                if (!TryGetPrivateField(type, inner, "isEmptyOutput", out var isEmptyObj)
+                    || !TryGetPrivateField(type, inner, "filePath", out var filePathObj))
+                {
+                    return false;
+                }
+
+                var hash = new HashCode();
+                hash.Add(1);
+                hash.Add(isEmptyObj as bool? ?? false);
+                hash.Add(filePathObj as string);
+                stateHash = hash.ToHashCode();
+                return true;
+            }
+            case PsdTachieSourceTypeName:
+            {
+                if (!TryGetPrivateField(type, inner, "isCleared", out var isClearedObj)
+                    || !TryGetPrivateField(type, inner, "filePath", out var filePathObj))
+                {
+                    return false;
+                }
+
+                if (isClearedObj is true)
+                {
+                    stateHash = HashCode.Combine(2, true, filePathObj as string);
+                    return true;
+                }
+
+                return false;
+            }
+            default:
+                return false;
+        }
     }
 
     public static bool IsTachieStatic(ISource source)

@@ -57,9 +57,14 @@ public sealed class NvencVideoFileWriterPlugin : IVideoFileWriterPlugin
                 return innerWriter;
             }
 
-            var parallelWriter = new ParallelNvencVideoFileWriter(innerWriter, scene, plan, snapshot.EnableStaticFrameSkip);
+            var parallelWriter = new ParallelNvencVideoFileWriter(
+                innerWriter,
+                scene,
+                plan,
+                snapshot.EnableStaticFrameSkip,
+                snapshot.EnableItemRenderCache);
             Log.Default.Write(
-                $"[NVEncPlugin] 高速モード（並列描画）開始: {scene.Width}x{scene.Height} {scene.FPS}fps frames={rangeStart}..{rangeEnd} workers={plan.Workers} window={plan.WindowSize} chunks={plan.Chunks.Count} staticSkip={(snapshot.EnableStaticFrameSkip ? "on" : "off")}"
+                $"[NVEncPlugin] 高速モード（並列描画）開始: {scene.Width}x{scene.Height} {scene.FPS}fps frames={rangeStart}..{rangeEnd} workers={plan.Workers} window={plan.WindowSize} chunks={plan.Chunks.Count} staticSkip={(snapshot.EnableStaticFrameSkip ? "on" : "off")} itemCache={(snapshot.EnableItemRenderCache ? "on" : "off")}"
                 + (plan.PluginLaneNames.Length > 0 ? $" pluginLane=[{string.Join(", ", plan.PluginLaneNames)}]" : string.Empty));
             return parallelWriter;
         }

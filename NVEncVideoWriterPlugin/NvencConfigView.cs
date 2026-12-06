@@ -12,6 +12,7 @@ internal sealed class NvencConfigView : UserControl
     private readonly CheckBox _hevcAsyncCheckBox;
     private readonly CheckBox _parallelRenderCheckBox;
     private readonly CheckBox _staticFrameSkipCheckBox;
+    private readonly CheckBox _itemRenderCacheCheckBox;
     private readonly CheckBox _debugLogCheckBox;
     private readonly CheckBox _commandLineModeCheckBox;
     private readonly TextBox _commandLineTextBox;
@@ -87,21 +88,35 @@ internal sealed class NvencConfigView : UserControl
             IsChecked = _settings.EnableStaticFrameSkip,
             IsEnabled = _settings.EnableParallelRender,
             ToolTip = "前フレームと変化がないフレームの描画を省略し、直前フレームを再利用して高速化します。",
-            Margin = new Thickness(18, 0, 0, 12),
+            Margin = new Thickness(18, 0, 0, 6),
         };
         _staticFrameSkipCheckBox.Checked += (_, _) => _settings.EnableStaticFrameSkip = true;
         _staticFrameSkipCheckBox.Unchecked += (_, _) => _settings.EnableStaticFrameSkip = false;
         panel.Children.Add(_staticFrameSkipCheckBox);
 
+        _itemRenderCacheCheckBox = new CheckBox
+        {
+            Content = "アイテム描画キャッシュを使用する（わずかに描画差が出る場合あり）",
+            IsChecked = _settings.EnableItemRenderCache,
+            IsEnabled = _settings.EnableParallelRender,
+            ToolTip = "静止している字幕・立ち絵・画像などのエフェクト描画結果を再利用して高速化します。標準出力と ±1 ピクセル程度のわずかな差が出る場合があります。",
+            Margin = new Thickness(18, 0, 0, 12),
+        };
+        _itemRenderCacheCheckBox.Checked += (_, _) => _settings.EnableItemRenderCache = true;
+        _itemRenderCacheCheckBox.Unchecked += (_, _) => _settings.EnableItemRenderCache = false;
+        panel.Children.Add(_itemRenderCacheCheckBox);
+
         _parallelRenderCheckBox.Checked += (_, _) =>
         {
             _settings.EnableParallelRender = true;
             _staticFrameSkipCheckBox.IsEnabled = true;
+            _itemRenderCacheCheckBox.IsEnabled = true;
         };
         _parallelRenderCheckBox.Unchecked += (_, _) =>
         {
             _settings.EnableParallelRender = false;
             _staticFrameSkipCheckBox.IsEnabled = false;
+            _itemRenderCacheCheckBox.IsEnabled = false;
         };
 
         _debugLogCheckBox = new CheckBox
