@@ -2965,6 +2965,7 @@ namespace
             }
 
             state->deviceContext->CopyResource(state->rgbTextures[slot], texture);
+            state->deviceContext->Flush();
             registered = state->registeredRgbs[slot];
             usedBufferFormat = state->bufferFormat;
         }
@@ -3040,6 +3041,11 @@ namespace
         if (status == NV_ENC_ERR_NEED_MORE_INPUT)
         {
             LogLine(state, L"encode needs more input");
+            if (state->asyncEnabled)
+            {
+                state->asyncPending[asyncSlot] = true;
+                state->asyncIndex = (asyncSlot + 1) % state->asyncBitstreams.size();
+            }
             return true;
         }
         if (!CheckStatus(state, status, L"nvEncEncodePicture failed"))
