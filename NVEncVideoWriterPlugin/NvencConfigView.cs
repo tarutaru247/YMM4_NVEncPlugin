@@ -10,10 +10,14 @@ internal sealed class NvencConfigView : UserControl
     private readonly TextBox _bitrateTextBox;
     private readonly ComboBox _qualityComboBox;
     private readonly CheckBox _hevcAsyncCheckBox;
+    private readonly CheckBox _parallelRenderCheckBox;
+    private readonly CheckBox _staticFrameSkipCheckBox;
     private readonly CheckBox _debugLogCheckBox;
-    private readonly NvencSettings _settings;
+    private readonly CheckBox _commandLineModeCheckBox;
+    private readonly TextBox _commandLineTextBox;
+    private readonly NvencPluginSettings _settings;
 
-    public NvencConfigView(NvencSettings settings)
+    public NvencConfigView(NvencPluginSettings settings)
     {
         _settings = settings;
         var panel = new StackPanel
@@ -50,7 +54,7 @@ internal sealed class NvencConfigView : UserControl
         _hevcAsyncCheckBox.Checked += (_, _) => _settings.HevcAsync = false;
         _hevcAsyncCheckBox.Unchecked += (_, _) => _settings.HevcAsync = true;
         panel.Children.Add(_hevcAsyncCheckBox);
-        
+
         _codecComboBox.SelectionChanged += (_, _) =>
         {
             _settings.Codec = _codecComboBox.SelectedIndex switch
@@ -66,6 +70,38 @@ internal sealed class NvencConfigView : UserControl
             }
 
             _settings.HevcAsync = !_hevcAsyncCheckBox.IsChecked.GetValueOrDefault(false);
+        };
+
+        _parallelRenderCheckBox = new CheckBox
+        {
+            Content = "高速モード（並列描画）を使用する",
+            IsChecked = _settings.EnableParallelRender,
+            ToolTip = "複数ワーカーで並列描画して高速化します。オフにすると従来の YMM4 標準描画方式を使用します。問題発生時は自動で通常方式に切り替わります。",
+            Margin = new Thickness(0, 0, 0, 6),
+        };
+        panel.Children.Add(_parallelRenderCheckBox);
+
+        _staticFrameSkipCheckBox = new CheckBox
+        {
+            Content = "静止フレームの描画をスキップする",
+            IsChecked = _settings.EnableStaticFrameSkip,
+            IsEnabled = _settings.EnableParallelRender,
+            ToolTip = "前フレームと変化がないフレームの描画を省略し、直前フレームを再利用して高速化します。",
+            Margin = new Thickness(18, 0, 0, 12),
+        };
+        _staticFrameSkipCheckBox.Checked += (_, _) => _settings.EnableStaticFrameSkip = true;
+        _staticFrameSkipCheckBox.Unchecked += (_, _) => _settings.EnableStaticFrameSkip = false;
+        panel.Children.Add(_staticFrameSkipCheckBox);
+
+        _parallelRenderCheckBox.Checked += (_, _) =>
+        {
+            _settings.EnableParallelRender = true;
+            _staticFrameSkipCheckBox.IsEnabled = true;
+        };
+        _parallelRenderCheckBox.Unchecked += (_, _) =>
+        {
+            _settings.EnableParallelRender = false;
+            _staticFrameSkipCheckBox.IsEnabled = false;
         };
 
         _debugLogCheckBox = new CheckBox
@@ -152,6 +188,55 @@ internal sealed class NvencConfigView : UserControl
             }
         };
         panel.Children.Add(_bitrateTextBox);
+
+        panel.Children.Add(new Separator
+        {
+            Margin = new Thickness(0, 8, 0, 12),
+        });
+
+        _commandLineModeCheckBox = new CheckBox
+        {
+            Content = "上級者向け: NVEncC コマンドライン指定モード",
+            IsChecked = _settings.UseCommandLine,
+            Margin = new Thickness(0, 0, 0, 6),
+        };
+        panel.Children.Add(_commandLineModeCheckBox);
+
+        panel.Children.Add(new TextBlock
+        {
+            Text = "対応するエンコーダー設定だけを指定できます。入力・出力・音声・VPP の指定や未知のオプションは、安全のためエラーになります。省略した項目には上の設定値を使用します。",
+            TextWrapping = TextWrapping.Wrap,
+            Margin = new Thickness(0, 0, 0, 6),
+        });
+
+        _commandLineTextBox = new TextBox
+        {
+            Text = _settings.CommandLine,
+            AcceptsReturn = true,
+            TextWrapping = TextWrapping.Wrap,
+            VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
+            MinHeight = 72,
+            IsEnabled = _settings.UseCommandLine,
+            ToolTip = "例: --codec hevc --preset p7 --vbr 12000 --max-bitrate 18000 --lookahead 16 --aq --aq-temporal",
+        };
+        _commandLineTextBox.TextChanged += (_, _) => _settings.CommandLine = _commandLineTextBox.Text;
+        panel.Children.Add(_commandLineTextBox);
+
+        void UpdateCommandLineMode()
+        {
+            _settings.UseCommandLine = _commandLineModeCheckBox.IsChecked.GetValueOrDefault(false);
+            _commandLineTextBox.IsEnabled = _settings.UseCommandLine;
+            _codecComboBox.IsEnabled = !_settings.UseCommandLine;
+            _rateControlComboBox.IsEnabled = !_settings.UseCommandLine;
+            _qualityComboBox.IsEnabled = !_settings.UseCommandLine;
+            _hevcAsyncCheckBox.IsEnabled = _settings.UseCommandLine || _settings.Codec == NvencCodec.H265;
+            _bitrateTextBox.IsEnabled = !_settings.UseCommandLine &&
+                _settings.RateControl != NvencRateControl.YouTubeRecommended;
+        }
+
+        _commandLineModeCheckBox.Checked += (_, _) => UpdateCommandLineMode();
+        _commandLineModeCheckBox.Unchecked += (_, _) => UpdateCommandLineMode();
+        UpdateCommandLineMode();
 
         Content = panel;
     }

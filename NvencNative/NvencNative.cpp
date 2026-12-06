@@ -34,8 +34,10 @@ namespace
 
     struct FileWriter
     {
+        static constexpr size_t kBufferCapacity = 1024 * 1024;
         HANDLE handle = INVALID_HANDLE_VALUE;
         uint64_t position = 0;
+        std::vector<uint8_t> buffer;
 
         bool Open(const std::wstring& path)
         {
@@ -52,6 +54,8 @@ namespace
                 return false;
             }
             position = 0;
+            buffer.clear();
+            buffer.reserve(kBufferCapacity);
             return true;
         }
 
@@ -60,21 +64,66 @@ namespace
             return handle != INVALID_HANDLE_VALUE;
         }
 
+        bool WriteRaw(const void* data, size_t size)
+        {
+            const uint8_t* ptr = static_cast<const uint8_t*>(data);
+            size_t remaining = size;
+            while (remaining > 0)
+            {
+                DWORD chunk = static_cast<DWORD>(std::min<size_t>(remaining, 0x40000000u));
+                DWORD written = 0;
+                if (!WriteFile(handle, ptr, chunk, &written, nullptr) || written != chunk)
+                {
+                    return false;
+                }
+                ptr += written;
+                remaining -= written;
+            }
+            return true;
+        }
+
+        bool Flush()
+        {
+            if (!IsOpen() || buffer.empty())
+            {
+                return IsOpen();
+            }
+            if (!WriteRaw(buffer.data(), buffer.size()))
+            {
+                return false;
+            }
+            buffer.clear();
+            return true;
+        }
+
         bool Write(const void* data, size_t size)
         {
             if (!IsOpen())
             {
                 return false;
             }
-            DWORD written = 0;
-            if (!WriteFile(handle, data, static_cast<DWORD>(size), &written, nullptr))
+            if (size == 0)
             {
-                return false;
+                return true;
             }
-            if (written != size)
+            if (size >= kBufferCapacity)
             {
-                return false;
+                if (!Flush() || !WriteRaw(data, size))
+                {
+                    return false;
+                }
+                position += size;
+                return true;
             }
+            if (buffer.size() + size > kBufferCapacity)
+            {
+                if (!Flush())
+                {
+                    return false;
+                }
+            }
+            const uint8_t* bytes = static_cast<const uint8_t*>(data);
+            buffer.insert(buffer.end(), bytes, bytes + size);
             position += size;
             return true;
         }
@@ -82,6 +131,10 @@ namespace
         bool Seek(uint64_t pos)
         {
             if (!IsOpen())
+            {
+                return false;
+            }
+            if (!Flush())
             {
                 return false;
             }
@@ -104,8 +157,10 @@ namespace
         {
             if (IsOpen())
             {
+                Flush();
                 CloseHandle(handle);
                 handle = INVALID_HANDLE_VALUE;
+                buffer.clear();
             }
         }
     };
@@ -203,14 +258,18 @@ namespace
         ID3D11Texture2D* nv12Texture = nullptr;
         ID3D11VideoProcessorOutputView* vpOutputView = nullptr;
         NV_ENC_REGISTERED_PTR registeredNv12 = nullptr;
-        ID3D11Texture2D* rgbTexture = nullptr;
-        NV_ENC_REGISTERED_PTR registeredRgb = nullptr;
+        std::vector<ID3D11Texture2D*> rgbTextures;
+        std::vector<NV_ENC_REGISTERED_PTR> registeredRgbs;
+        size_t rgbSlotCursor = 0;
+        NV_ENC_REGISTERED_PTR lastEncodedRegistered = nullptr;
+        NV_ENC_BUFFER_FORMAT lastEncodedBufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;
         std::mutex fileMutex;
         std::mutex logMutex;
+        std::mutex errorMutex;
         std::mutex writerMutex;
         std::condition_variable writerCv;
         std::thread writerThread;
-        bool writerStarted = false;
+        std::atomic_bool writerStarted = false;
         bool writerStop = false;
         std::atomic_bool writerError = false;
         struct EncodedSample
@@ -284,7 +343,7 @@ namespace
     bool ProcessAudioOutput(EncoderState* state);
     bool EncodeAudioFrame(EncoderState* state, const int16_t* pcm, uint32_t frameSamplesPerChannel);
     bool FlushAudio(EncoderState* state);
-    bool EnsureRgbResource(EncoderState* state, ID3D11Texture2D* texture);
+    bool EnsureRgbResource(EncoderState* state, ID3D11Texture2D* texture, size_t slot);
     bool EnsureVideoProcessor(EncoderState* state);
     ID3D11Texture2D* ConvertToNv12(EncoderState* state, ID3D11Texture2D* texture);
     void StartWriterThread(EncoderState* state);
@@ -294,7 +353,10 @@ namespace
     {
         if (state)
         {
-            state->lastError = message;
+            {
+                std::lock_guard<std::mutex> lock(state->errorMutex);
+                state->lastError = message;
+            }
             LogLine(state, L"[error] " + message);
         }
     }
@@ -2330,8 +2392,16 @@ namespace
                 return false;
             }
 
-            Sleep(2);
-            waited += 2;
+            if (waited < 4)
+            {
+                SwitchToThread();
+                waited += 1;
+            }
+            else
+            {
+                Sleep(1);
+                waited += 1;
+            }
         }
 
         LogLine(state, L"async lock timeout slot=" + std::to_wstring(index));
@@ -2522,7 +2592,7 @@ namespace
     }
 
 
-    bool InitializeEncoder(EncoderState* state, ID3D11Device* device, int width, int height, int fps, int bitrateKbps, int codec, int quality, int fastPreset, int rateControlMode, int maxBitrateKbps, NV_ENC_BUFFER_FORMAT bufferFormat, int hevcAsync)
+    bool InitializeEncoder(EncoderState* state, ID3D11Device* device, int width, int height, int fps, int bitrateKbps, int codec, int quality, int fastPreset, int rateControlMode, int maxBitrateKbps, NV_ENC_BUFFER_FORMAT bufferFormat, int hevcAsync, const NvencEncoderOptions* advancedOptions)
     {
         state->width = width;
         state->height = height;
@@ -2599,12 +2669,29 @@ namespace
         {
             encodeGuid = NV_ENC_CODEC_AV1_GUID;
         }
-        const GUID presetGuid = (state->fastPreset != 0)
+        GUID presetGuid = (state->fastPreset != 0)
             ? NV_ENC_PRESET_P1_GUID
             : (quality <= 0 ? NV_ENC_PRESET_P1_GUID : (quality == 2 ? NV_ENC_PRESET_P7_GUID : NV_ENC_PRESET_P3_GUID));
-        const NV_ENC_TUNING_INFO tuningInfo = (state->fastPreset != 0)
+        NV_ENC_TUNING_INFO tuningInfo = (state->fastPreset != 0)
             ? NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY
             : NV_ENC_TUNING_INFO_HIGH_QUALITY;
+        if (advancedOptions)
+        {
+            switch (advancedOptions->preset)
+            {
+            case 1: presetGuid = NV_ENC_PRESET_P1_GUID; break;
+            case 2: presetGuid = NV_ENC_PRESET_P2_GUID; break;
+            case 3: presetGuid = NV_ENC_PRESET_P3_GUID; break;
+            case 4: presetGuid = NV_ENC_PRESET_P4_GUID; break;
+            case 5: presetGuid = NV_ENC_PRESET_P5_GUID; break;
+            case 6: presetGuid = NV_ENC_PRESET_P6_GUID; break;
+            case 7: presetGuid = NV_ENC_PRESET_P7_GUID; break;
+            default:
+                SetError(state, L"NVEncC option: preset must be p1-p7.");
+                return false;
+            }
+            tuningInfo = static_cast<NV_ENC_TUNING_INFO>(advancedOptions->tuning);
+        }
 
         NV_ENC_PRESET_CONFIG presetConfig{};
         presetConfig.version = NV_ENC_PRESET_CONFIG_VER;
@@ -2635,15 +2722,49 @@ namespace
         state->initParams.enableEncodeAsync = allowAsync ? 1 : 0;
         state->initParams.encodeConfig = &state->config;
 
-        state->config.rcParams.rateControlMode = (rateControlMode == 1) ? NV_ENC_PARAMS_RC_VBR : NV_ENC_PARAMS_RC_CBR;
-        state->config.rcParams.averageBitRate = static_cast<uint32_t>(bitrateKbps) * 1000;
-        state->config.rcParams.maxBitRate = (rateControlMode == 1 && maxBitrateKbps > 0)
-            ? static_cast<uint32_t>(maxBitrateKbps) * 1000
-            : state->config.rcParams.averageBitRate;
-        state->config.gopLength = state->fps * 2;
-        state->config.frameIntervalP = 1;
-        state->config.rcParams.enableLookahead = 0;
-        state->config.rcParams.lookaheadDepth = 0;
+        if (advancedOptions)
+        {
+            state->config.rcParams.rateControlMode = static_cast<NV_ENC_PARAMS_RC_MODE>(advancedOptions->rateControl);
+            state->config.rcParams.averageBitRate = static_cast<uint32_t>(advancedOptions->bitrateKbps) * 1000;
+            state->config.rcParams.maxBitRate = static_cast<uint32_t>(advancedOptions->maxBitrateKbps) * 1000;
+            state->config.rcParams.vbvBufferSize = static_cast<uint32_t>(advancedOptions->vbvBufferSizeKbps) * 1000;
+            state->config.rcParams.constQP.qpIntra = static_cast<uint32_t>(advancedOptions->qpI);
+            state->config.rcParams.constQP.qpInterP = static_cast<uint32_t>(advancedOptions->qpP);
+            state->config.rcParams.constQP.qpInterB = static_cast<uint32_t>(advancedOptions->qpB);
+            state->config.rcParams.multiPass = static_cast<NV_ENC_MULTI_PASS>(advancedOptions->multiPass);
+            state->config.gopLength = advancedOptions->gopLength > 0
+                ? static_cast<uint32_t>(advancedOptions->gopLength)
+                : static_cast<uint32_t>(state->fps * 2);
+            // The built-in MP4 muxer currently writes decoding and presentation order identically.
+            // Keep IP-only output until composition-time offsets are supported.
+            state->config.frameIntervalP = 1;
+            state->config.rcParams.enableLookahead = advancedOptions->lookaheadDepth > 0 ? 1 : 0;
+            state->config.rcParams.lookaheadDepth = static_cast<uint16_t>(advancedOptions->lookaheadDepth);
+            if (advancedOptions->spatialAq >= 0)
+            {
+                state->config.rcParams.enableAQ = advancedOptions->spatialAq != 0 ? 1 : 0;
+            }
+            if (advancedOptions->temporalAq >= 0)
+            {
+                state->config.rcParams.enableTemporalAQ = advancedOptions->temporalAq != 0 ? 1 : 0;
+            }
+            if (advancedOptions->aqStrength >= 0)
+            {
+                state->config.rcParams.aqStrength = static_cast<uint32_t>(advancedOptions->aqStrength);
+            }
+        }
+        else
+        {
+            state->config.rcParams.rateControlMode = (rateControlMode == 1) ? NV_ENC_PARAMS_RC_VBR : NV_ENC_PARAMS_RC_CBR;
+            state->config.rcParams.averageBitRate = static_cast<uint32_t>(bitrateKbps) * 1000;
+            state->config.rcParams.maxBitRate = (rateControlMode == 1 && maxBitrateKbps > 0)
+                ? static_cast<uint32_t>(maxBitrateKbps) * 1000
+                : state->config.rcParams.averageBitRate;
+            state->config.gopLength = state->fps * 2;
+            state->config.frameIntervalP = 1;
+            state->config.rcParams.enableLookahead = 0;
+            state->config.rcParams.lookaheadDepth = 0;
+        }
         if (state->fastPreset != 0)
         {
             state->initParams.enableSubFrameWrite = 1;
@@ -2716,7 +2837,7 @@ namespace
         }
         else
         {
-            uint32_t asyncDepth = 4;
+            uint32_t asyncDepth = 8;
             if (state->config.rcParams.enableLookahead && state->config.rcParams.lookaheadDepth > 0)
             {
                 asyncDepth = std::max<uint32_t>(asyncDepth, state->config.rcParams.lookaheadDepth + 2);
@@ -2746,6 +2867,8 @@ namespace
         }
         return true;
     }
+
+    bool SubmitRegisteredResource(EncoderState* state, NV_ENC_REGISTERED_PTR registered, NV_ENC_BUFFER_FORMAT usedBufferFormat);
 
     bool EncodeTexture(EncoderState* state, ID3D11Texture2D* texture)
     {
@@ -2793,15 +2916,44 @@ namespace
 
         if (!registered)
         {
-            if (!EnsureRgbResource(state, texture))
+            const size_t poolSize = state->asyncEnabled && !state->asyncBitstreams.empty()
+                ? state->asyncBitstreams.size()
+                : 1;
+            const size_t slot = state->rgbSlotCursor % poolSize;
+            state->rgbSlotCursor = (slot + 1) % poolSize;
+
+            if (!EnsureRgbResource(state, texture, slot))
             {
                 SetError(state, L"Failed to prepare RGB input resource.");
                 return false;
             }
 
-            state->deviceContext->CopyResource(state->rgbTexture, texture);
-            registered = state->registeredRgb;
+            state->deviceContext->CopyResource(state->rgbTextures[slot], texture);
+            registered = state->registeredRgbs[slot];
             usedBufferFormat = state->bufferFormat;
+        }
+
+        state->lastEncodedRegistered = registered;
+        state->lastEncodedBufferFormat = usedBufferFormat;
+        return SubmitRegisteredResource(state, registered, usedBufferFormat);
+    }
+
+    bool EncodeRepeatFrame(EncoderState* state)
+    {
+        if (!state || !state->lastEncodedRegistered)
+        {
+            SetError(state, L"No previous frame available to repeat.");
+            return false;
+        }
+
+        return SubmitRegisteredResource(state, state->lastEncodedRegistered, state->lastEncodedBufferFormat);
+    }
+
+    bool SubmitRegisteredResource(EncoderState* state, NV_ENC_REGISTERED_PTR registered, NV_ENC_BUFFER_FORMAT usedBufferFormat)
+    {
+        if (!state || !registered)
+        {
+            return false;
         }
 
         NV_ENC_MAP_INPUT_RESOURCE map{};
@@ -2884,7 +3036,7 @@ namespace
         return ok;
     }
 
-    bool EnsureRgbResource(EncoderState* state, ID3D11Texture2D* texture)
+    bool EnsureRgbResource(EncoderState* state, ID3D11Texture2D* texture, size_t slot)
     {
         if (!state || !state->device || !texture)
         {
@@ -2900,18 +3052,24 @@ namespace
             }
         }
 
+        if (state->rgbTextures.size() <= slot)
+        {
+            state->rgbTextures.resize(slot + 1, nullptr);
+            state->registeredRgbs.resize(slot + 1, nullptr);
+        }
+
         D3D11_TEXTURE2D_DESC srcDesc{};
         texture->GetDesc(&srcDesc);
 
         bool recreate = false;
-        if (!state->rgbTexture)
+        if (!state->rgbTextures[slot])
         {
             recreate = true;
         }
         else
         {
             D3D11_TEXTURE2D_DESC dstDesc{};
-            state->rgbTexture->GetDesc(&dstDesc);
+            state->rgbTextures[slot]->GetDesc(&dstDesc);
             if (dstDesc.Width != srcDesc.Width || dstDesc.Height != srcDesc.Height || dstDesc.Format != srcDesc.Format)
             {
                 recreate = true;
@@ -2920,15 +3078,19 @@ namespace
 
         if (recreate)
         {
-            if (state->registeredRgb)
+            if (state->registeredRgbs[slot])
             {
-                state->funcs.nvEncUnregisterResource(state->session, state->registeredRgb);
-                state->registeredRgb = nullptr;
+                if (state->lastEncodedRegistered == state->registeredRgbs[slot])
+                {
+                    state->lastEncodedRegistered = nullptr;
+                }
+                state->funcs.nvEncUnregisterResource(state->session, state->registeredRgbs[slot]);
+                state->registeredRgbs[slot] = nullptr;
             }
-            if (state->rgbTexture)
+            if (state->rgbTextures[slot])
             {
-                state->rgbTexture->Release();
-                state->rgbTexture = nullptr;
+                state->rgbTextures[slot]->Release();
+                state->rgbTextures[slot] = nullptr;
             }
 
             D3D11_TEXTURE2D_DESC desc = srcDesc;
@@ -2941,18 +3103,18 @@ namespace
             desc.CPUAccessFlags = 0;
             desc.MiscFlags = 0;
 
-            if (FAILED(state->device->CreateTexture2D(&desc, nullptr, &state->rgbTexture)) || !state->rgbTexture)
+            if (FAILED(state->device->CreateTexture2D(&desc, nullptr, &state->rgbTextures[slot])) || !state->rgbTextures[slot])
             {
                 return false;
             }
         }
 
-        if (!state->registeredRgb)
+        if (!state->registeredRgbs[slot])
         {
             NV_ENC_REGISTER_RESOURCE registerRes{};
             registerRes.version = NV_ENC_REGISTER_RESOURCE_VER;
             registerRes.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
-            registerRes.resourceToRegister = state->rgbTexture;
+            registerRes.resourceToRegister = state->rgbTextures[slot];
             registerRes.width = state->width;
             registerRes.height = state->height;
             registerRes.bufferFormat = state->bufferFormat;
@@ -2963,7 +3125,7 @@ namespace
             {
                 return false;
             }
-            state->registeredRgb = registerRes.registeredResource;
+            state->registeredRgbs[slot] = registerRes.registeredResource;
         }
 
         return true;
@@ -3074,14 +3236,19 @@ namespace
 
     void StartWriterThread(EncoderState* state)
     {
-        if (!state || state->writerStarted)
+        if (!state || state->writerStarted.load(std::memory_order_acquire))
+        {
+            return;
+        }
+        std::lock_guard<std::mutex> startLock(state->writerMutex);
+        if (state->writerStarted.load(std::memory_order_relaxed))
         {
             return;
         }
         LogLine(state, L"writer thread start");
         state->writerStop = false;
         state->writerError = false;
-        state->writerStarted = true;
+        state->writerStarted.store(true, std::memory_order_release);
         state->writerThread = std::thread([state]()
         {
             for (;;)
@@ -3137,7 +3304,7 @@ namespace
 
     void StopWriterThread(EncoderState* state)
     {
-        if (!state || !state->writerStarted)
+        if (!state || !state->writerStarted.load(std::memory_order_acquire))
         {
             return;
         }
@@ -3151,7 +3318,7 @@ namespace
         {
             state->writerThread.join();
         }
-        state->writerStarted = false;
+        state->writerStarted.store(false, std::memory_order_release);
         LogLine(state, L"writer thread stopped");
     }
 }
@@ -3169,7 +3336,7 @@ void* NvencCreate(ID3D11Device* device, int width, int height, int fps, int bitr
     OpenLog(state);
     LogLine(state, L"create encoder");
 
-    if (!InitializeEncoder(state, device, width, height, fps, bitrateKbps, codec, quality, fastPreset, rateControlMode, maxBitrateKbps, static_cast<NV_ENC_BUFFER_FORMAT>(bufferFormat), hevcAsync))
+    if (!InitializeEncoder(state, device, width, height, fps, bitrateKbps, codec, quality, fastPreset, rateControlMode, maxBitrateKbps, static_cast<NV_ENC_BUFFER_FORMAT>(bufferFormat), hevcAsync, nullptr))
     {
         return state;
     }
@@ -3184,6 +3351,44 @@ void* NvencCreate(ID3D11Device* device, int width, int height, int fps, int bitr
     return state;
 }
 
+void* NvencCreateWithOptions(ID3D11Device* device, int width, int height, int fps, int bufferFormat, int hevcAsync, int enableDebugLog, const wchar_t* outputPath, const NvencEncoderOptions* options)
+{
+    if (!device || !outputPath || !options)
+    {
+        return nullptr;
+    }
+
+    auto* state = new EncoderState();
+    state->outputPath = outputPath;
+    state->logEnabled = enableDebugLog != 0;
+    OpenLog(state);
+    LogLine(state, L"create encoder (NVEncC command line mode)");
+
+    if (options->version != 1 || options->size < static_cast<int>(sizeof(NvencEncoderOptions)))
+    {
+        SetError(state, L"NVEncC option structure version mismatch. Reinstall the plug-in.");
+        return state;
+    }
+
+    if (!InitializeEncoder(state, device, width, height, fps,
+        options->bitrateKbps, options->codec, 1, 0,
+        options->rateControl == NV_ENC_PARAMS_RC_VBR ? 1 : 0,
+        options->maxBitrateKbps, static_cast<NV_ENC_BUFFER_FORMAT>(bufferFormat),
+        hevcAsync, options))
+    {
+        return state;
+    }
+
+    std::vector<uint8_t> empty;
+    if (!InitializeMp4Writer(state, options->codec, empty))
+    {
+        return state;
+    }
+
+    LogLine(state, L"encoder initialized (NVEncC command line mode)");
+    return state;
+}
+
 int NvencEncode(void* handle, ID3D11Texture2D* texture)
 {
     auto* state = reinterpret_cast<EncoderState*>(handle);
@@ -3193,6 +3398,22 @@ int NvencEncode(void* handle, ID3D11Texture2D* texture)
     }
 
     if (!EncodeTexture(state, texture))
+    {
+        return 0;
+    }
+
+    return 1;
+}
+
+int NvencEncodeRepeat(void* handle)
+{
+    auto* state = reinterpret_cast<EncoderState*>(handle);
+    if (!state)
+    {
+        return 0;
+    }
+
+    if (!EncodeRepeatFrame(state))
     {
         return 0;
     }
@@ -3328,11 +3549,16 @@ void NvencDestroy(void* handle)
     if (state->session)
     {
         ReleaseAsyncResources(state);
-        if (state->registeredRgb)
+        for (auto& reg : state->registeredRgbs)
         {
-            state->funcs.nvEncUnregisterResource(state->session, state->registeredRgb);
-            state->registeredRgb = nullptr;
+            if (reg)
+            {
+                state->funcs.nvEncUnregisterResource(state->session, reg);
+                reg = nullptr;
+            }
         }
+        state->registeredRgbs.clear();
+        state->lastEncodedRegistered = nullptr;
         if (state->registeredNv12)
         {
             state->funcs.nvEncUnregisterResource(state->session, state->registeredNv12);
@@ -3376,11 +3602,15 @@ void NvencDestroy(void* handle)
         state->vpOutputView->Release();
         state->vpOutputView = nullptr;
     }
-    if (state->rgbTexture)
+    for (auto& tex : state->rgbTextures)
     {
-        state->rgbTexture->Release();
-        state->rgbTexture = nullptr;
+        if (tex)
+        {
+            tex->Release();
+            tex = nullptr;
+        }
     }
+    state->rgbTextures.clear();
     if (state->nv12Texture)
     {
         state->nv12Texture->Release();

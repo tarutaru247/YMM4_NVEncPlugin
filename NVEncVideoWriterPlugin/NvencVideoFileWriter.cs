@@ -1,5 +1,6 @@
 using System.Collections.Generic;
 using System.Runtime.InteropServices;
+using System.Threading;
 using Vortice.Direct2D1;
 using Vortice.Direct3D11;
 using Vortice.DXGI;
@@ -16,7 +17,10 @@ internal sealed class NvencVideoFileWriter : IVideoFileWriter2, IDisposable
     private readonly int _audioChannels;
     private IntPtr _encoderHandle = IntPtr.Zero;
     private bool _disposed;
-    private readonly object _encodeLock = new();
+    // Always acquire _videoLock before _audioLock when both are needed to prevent deadlocks.
+    private readonly object _videoLock = new();
+    private readonly object _audioLock = new();
+    private readonly List<float> _pendingAudio = new();
 
     public NvencVideoFileWriter(string outputPath, VideoInfo videoInfo, NvencSettings settings)
     {
@@ -28,8 +32,6 @@ internal sealed class NvencVideoFileWriter : IVideoFileWriter2, IDisposable
 
     public VideoFileWriterSupportedStreams SupportedStreams => VideoFileWriterSupportedStreams.Audio | VideoFileWriterSupportedStreams.Video;
 
-    private readonly List<float> _pendingAudio = new();
-
     public void WriteAudio(float[] samples)
     {
         EnsureNotDisposed();
@@ -38,15 +40,16 @@ internal sealed class NvencVideoFileWriter : IVideoFileWriter2, IDisposable
             return;
         }
 
-        lock (_encodeLock)
+        lock (_audioLock)
         {
-            if (_encoderHandle == IntPtr.Zero)
+            var handle = Volatile.Read(ref _encoderHandle);
+            if (handle == IntPtr.Zero)
             {
                 _pendingAudio.AddRange(samples);
                 return;
             }
 
-            WriteAudioInternal(samples);
+            WriteAudioInternal(handle, samples);
         }
     }
 
@@ -71,17 +74,63 @@ internal sealed class NvencVideoFileWriter : IVideoFileWriter2, IDisposable
             throw new InvalidOperationException("D3D11 テクスチャを取得できませんでした。");
         }
 
-        lock (_encodeLock)
+        WriteVideoTexture(texture);
+    }
+
+    internal void WriteVideoTexture(ID3D11Texture2D texture)
+    {
+        EnsureNotDisposed();
+
+        if (_videoInfo.HasErrors || _videoInfo.Width <= 0 || _videoInfo.Height <= 0)
         {
-            if (_encoderHandle == IntPtr.Zero)
+            return;
+        }
+
+        lock (_videoLock)
+        {
+            var handle = Volatile.Read(ref _encoderHandle);
+            if (handle == IntPtr.Zero)
             {
-                InitializeEncoder(texture);
+                lock (_audioLock)
+                {
+                    handle = Volatile.Read(ref _encoderHandle);
+                    if (handle == IntPtr.Zero)
+                    {
+                        InitializeEncoderLocked(texture);
+                        handle = _encoderHandle;
+                    }
+                }
             }
 
-            var result = NvencNativeMethods.NvencEncode(_encoderHandle, texture.NativePointer);
+            var result = NvencNativeMethods.NvencEncode(handle, texture.NativePointer);
             if (result == 0)
             {
-                throw new InvalidOperationException(GetNativeError());
+                throw new InvalidOperationException(GetNativeError(handle));
+            }
+        }
+    }
+
+    internal void WriteVideoRepeat()
+    {
+        EnsureNotDisposed();
+
+        if (_videoInfo.HasErrors || _videoInfo.Width <= 0 || _videoInfo.Height <= 0)
+        {
+            return;
+        }
+
+        lock (_videoLock)
+        {
+            var handle = Volatile.Read(ref _encoderHandle);
+            if (handle == IntPtr.Zero)
+            {
+                throw new InvalidOperationException("直前フレームがエンコードされていないため、静止フレームの再利用ができません。");
+            }
+
+            var result = NvencNativeMethods.NvencEncodeRepeat(handle);
+            if (result == 0)
+            {
+                throw new InvalidOperationException(GetNativeError(handle));
             }
         }
     }
@@ -95,25 +144,29 @@ internal sealed class NvencVideoFileWriter : IVideoFileWriter2, IDisposable
 
         _disposed = true;
 
-        lock (_encodeLock)
+        lock (_videoLock)
         {
-            if (_encoderHandle != IntPtr.Zero)
+            lock (_audioLock)
             {
-                var finalizeResult = NvencNativeMethods.NvencFinalize(_encoderHandle);
-                var finalizeError = finalizeResult == 0 ? GetNativeError() : string.Empty;
-                NvencNativeMethods.NvencDestroy(_encoderHandle);
-                _encoderHandle = IntPtr.Zero;
-                if (finalizeResult == 0)
+                var handle = _encoderHandle;
+                if (handle != IntPtr.Zero)
                 {
-                    throw new InvalidOperationException(string.IsNullOrWhiteSpace(finalizeError)
-                        ? "NVENC 出力の終了処理に失敗しました。"
-                        : finalizeError);
+                    var finalizeResult = NvencNativeMethods.NvencFinalize(handle);
+                    var finalizeError = finalizeResult == 0 ? GetNativeError(handle) : string.Empty;
+                    NvencNativeMethods.NvencDestroy(handle);
+                    Volatile.Write(ref _encoderHandle, IntPtr.Zero);
+                    if (finalizeResult == 0)
+                    {
+                        throw new InvalidOperationException(string.IsNullOrWhiteSpace(finalizeError)
+                            ? "NVENC 出力の終了処理に失敗しました。"
+                            : finalizeError);
+                    }
                 }
             }
         }
     }
 
-    private void InitializeEncoder(ID3D11Texture2D texture)
+    private void InitializeEncoderLocked(ID3D11Texture2D texture)
     {
         using var device = texture.Device;
         if (device is null)
@@ -145,60 +198,115 @@ internal sealed class NvencVideoFileWriter : IVideoFileWriter2, IDisposable
             : bitrate;
         var bufferFormat = ResolveBufferFormat(texture);
 
-        _encoderHandle = NvencNativeMethods.NvencCreate(
-            device.NativePointer,
-            _videoInfo.Width,
-            _videoInfo.Height,
-            fps,
-            bitrate,
-            codec,
-            quality,
-            0,
-            rateControl,
-            maxBitrate,
-            bufferFormat,
-            _settings.HevcAsync && _settings.Codec == NvencCodec.H265 ? 1 : 0,
-            _settings.EnableDebugLog ? 1 : 0,
-            _outputPath);
+        IntPtr createdHandle;
+        if (_settings.UseCommandLine)
+        {
+            var commandLine = NvencCommandLineOptions.Parse(_settings.CommandLine, _settings, bitrate);
+            var options = new NvencNativeMethods.NvencEncoderOptions
+            {
+                Version = 1,
+                Size = Marshal.SizeOf<NvencNativeMethods.NvencEncoderOptions>(),
+                Codec = commandLine.Codec switch
+                {
+                    NvencCodec.H265 => 1,
+                    NvencCodec.AV1 => 2,
+                    _ => 0,
+                },
+                Preset = commandLine.Preset,
+                Tuning = commandLine.Tuning,
+                RateControl = commandLine.RateControl,
+                BitrateKbps = commandLine.BitrateKbps,
+                MaxBitrateKbps = commandLine.MaxBitrateKbps,
+                VbvBufferSizeKbps = commandLine.VbvBufferSizeKbps,
+                QpI = commandLine.QpI,
+                QpP = commandLine.QpP,
+                QpB = commandLine.QpB,
+                GopLength = commandLine.GopLength,
+                Reserved = 0,
+                LookaheadDepth = commandLine.LookaheadDepth,
+                SpatialAq = commandLine.SpatialAq,
+                TemporalAq = commandLine.TemporalAq,
+                AqStrength = commandLine.AqStrength,
+                MultiPass = commandLine.MultiPass,
+            };
+            try
+            {
+                createdHandle = NvencNativeMethods.NvencCreateWithOptions(
+                    device.NativePointer,
+                    _videoInfo.Width,
+                    _videoInfo.Height,
+                    fps,
+                    bufferFormat,
+                    _settings.HevcAsync && commandLine.Codec == NvencCodec.H265 ? 1 : 0,
+                    _settings.EnableDebugLog ? 1 : 0,
+                    _outputPath,
+                    ref options);
+            }
+            catch (EntryPointNotFoundException exception)
+            {
+                throw new InvalidOperationException(
+                    "コマンドライン指定モードに対応する NvencNative.dll が見つかりません。プラグインを上書きインストールしてください。",
+                    exception);
+            }
+        }
+        else
+        {
+            createdHandle = NvencNativeMethods.NvencCreate(
+                device.NativePointer,
+                _videoInfo.Width,
+                _videoInfo.Height,
+                fps,
+                bitrate,
+                codec,
+                quality,
+                0,
+                rateControl,
+                maxBitrate,
+                bufferFormat,
+                _settings.HevcAsync && _settings.Codec == NvencCodec.H265 ? 1 : 0,
+                _settings.EnableDebugLog ? 1 : 0,
+                _outputPath);
+        }
 
-        if (_encoderHandle == IntPtr.Zero)
+        if (createdHandle == IntPtr.Zero)
         {
             throw new InvalidOperationException("NVENC 初期化に失敗しました。");
         }
 
-        var error = GetNativeError();
+        var error = GetNativeError(createdHandle);
         if (!string.IsNullOrWhiteSpace(error))
         {
-            NvencNativeMethods.NvencDestroy(_encoderHandle);
-            _encoderHandle = IntPtr.Zero;
+            NvencNativeMethods.NvencDestroy(createdHandle);
             throw new InvalidOperationException(error);
         }
+
+        Volatile.Write(ref _encoderHandle, createdHandle);
 
         if (_pendingAudio.Count > 0)
         {
             var buffer = _pendingAudio.ToArray();
             _pendingAudio.Clear();
-            WriteAudioInternal(buffer);
+            WriteAudioInternal(createdHandle, buffer);
         }
     }
 
-    private void WriteAudioInternal(float[] samples)
+    private void WriteAudioInternal(IntPtr handle, float[] samples)
     {
         var sampleRate = Math.Max(8000, _videoInfo.Hz);
-        var result = NvencNativeMethods.NvencWriteAudio(_encoderHandle, samples, samples.Length, sampleRate, _audioChannels);
+        var result = NvencNativeMethods.NvencWriteAudio(handle, samples, samples.Length, sampleRate, _audioChannels);
         if (result == 0)
         {
-            throw new InvalidOperationException(GetNativeError());
+            throw new InvalidOperationException(GetNativeError(handle));
         }
     }
 
-    private string GetNativeError()
+    private static string GetNativeError(IntPtr handle)
     {
-        if (_encoderHandle == IntPtr.Zero)
+        if (handle == IntPtr.Zero)
         {
             return string.Empty;
         }
-        var ptr = NvencNativeMethods.NvencGetLastError(_encoderHandle);
+        var ptr = NvencNativeMethods.NvencGetLastError(handle);
         return ptr == IntPtr.Zero ? string.Empty : Marshal.PtrToStringUni(ptr) ?? string.Empty;
     }
 
@@ -262,6 +370,4 @@ internal sealed class NvencVideoFileWriter : IVideoFileWriter2, IDisposable
         public const int ARGB = 0x01000000;
         public const int ABGR = 0x10000000;
     }
-
-    
 }

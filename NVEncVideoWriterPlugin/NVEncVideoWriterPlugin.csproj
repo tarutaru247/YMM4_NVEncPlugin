@@ -18,11 +18,21 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <Reference Include="YukkuriMovieMaker">
+      <HintPath>$(YMM4DirPath)YukkuriMovieMaker.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="YukkuriMovieMaker.Settings">
+      <HintPath>$(YMM4DirPath)YukkuriMovieMaker.Settings.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
     <Reference Include="YukkuriMovieMaker.Controls">
       <HintPath>$(YMM4DirPath)YukkuriMovieMaker.Controls.dll</HintPath>
+      <Private>false</Private>
     </Reference>
     <Reference Include="YukkuriMovieMaker.Plugin">
       <HintPath>$(YMM4DirPath)YukkuriMovieMaker.Plugin.dll</HintPath>
+      <Private>false</Private>
     </Reference>
     <Reference Include="SharpGen.Runtime">
       <HintPath>$(YMM4DirPath)SharpGen.Runtime.dll</HintPath>
