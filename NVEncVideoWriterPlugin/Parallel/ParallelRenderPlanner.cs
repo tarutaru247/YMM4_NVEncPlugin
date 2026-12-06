@@ -124,6 +124,170 @@ internal static class ParallelRenderPlanner
         return new Plan(start, end, workers, windowSize, chunks, laneFlags, lanePlugins);
     }
 
+    internal sealed record MultiSessionPlan(
+        int Start,
+        int End,
+        int SessionCount,
+        IReadOnlyList<(int Start, int End)> Chunks,
+        IReadOnlyList<(int StartChunk, int EndChunk)> ChunkBatches,
+        bool[] BatchPluginLaneFlags,
+        string[] PluginLaneNames,
+        string? SkipReason = null);
+
+    public static MultiSessionPlan CreateMultiSessionPlan(Scene scene, int start, int end)
+    {
+        var frameCount = end - start;
+        if (frameCount < 120)
+        {
+            return new MultiSessionPlan(start, end, 1, [(start, end)], [(0, 1)], [false], [], "short_range");
+        }
+
+        if (!HasEvenDimensions(scene.Timeline.VideoInfo))
+        {
+            return new MultiSessionPlan(start, end, 1, [(start, end)], [(0, 1)], [false], [], "odd_dimensions");
+        }
+
+        var (hasVideoItems, videoBoundaries, maxConcurrentEffects) = AnalyzeTimeline(scene.Timeline, start, end);
+        if (maxConcurrentEffects >= GpuSaturatedEffectThreshold)
+        {
+            return new MultiSessionPlan(start, end, 1, [(start, end)], [(0, 1)], [false], [], "gpu_saturated_effects");
+        }
+
+        var maxGop = Math.Clamp(scene.FPS * 2, 30, 120);
+        // Scale up to 8 sessions so Dual/Triple/Quad NVENC GPUs are fully saturated.
+        var cpuCap = Math.Clamp(Environment.ProcessorCount / 3, 2, 8);
+        var lengthCap = frameCount >= 1200 ? cpuCap : Math.Min(4, cpuCap);
+        var availableVram = QueryAvailableVramBytes();
+        const ulong bytesPerSession = 220UL * 1024 * 1024;
+        var vramCap = availableVram > bytesPerSession * 2
+            ? (int)Math.Clamp(availableVram / 3UL / bytesPerSession, 1UL, (ulong)lengthCap)
+            : 1;
+        var sessionCount = Math.Min(lengthCap, vramCap);
+        if (sessionCount < 2)
+        {
+            return new MultiSessionPlan(start, end, 1, [(start, end)], [(0, 1)], [false], [], "vram_or_cpu");
+        }
+
+        var chunkFrames = frameCount >= sessionCount * maxGop
+            ? maxGop
+            : Math.Clamp(frameCount / (sessionCount * 2), 30, maxGop);
+        var chunks = CreateFixedChunks(start, end, chunkFrames, videoBoundaries);
+        sessionCount = Math.Min(sessionCount, chunks.Count);
+        if (sessionCount < 2)
+        {
+            return new MultiSessionPlan(start, end, 1, chunks, [(0, chunks.Count)], [false], [], "few_chunks");
+        }
+
+        // For pure video without effects on short ranges, still allow multi-session when long enough (>= 600 frames)
+        // because multi-NVENC accelerates encoding itself beyond single-session throughput.
+        if (hasVideoItems && maxConcurrentEffects == 0 && frameCount < 600)
+        {
+            return new MultiSessionPlan(start, end, 1, chunks, [(0, chunks.Count)], [false], [], "short_video_only");
+        }
+
+        var batches = CreateChunkBatches(chunks, videoBoundaries, sessionCount);
+        var batchRanges = new List<(int Start, int End)>(batches.Count);
+        foreach (var (firstChunk, endChunk) in batches)
+        {
+            batchRanges.Add((chunks[firstChunk].Start, chunks[endChunk - 1].End));
+        }
+
+        var (laneFlags, lanePlugins) = FindPluginLaneRanges(scene, batchRanges);
+        return new MultiSessionPlan(start, end, sessionCount, chunks, batches, laneFlags, lanePlugins);
+    }
+
+    private static List<(int Start, int End)> CreateFixedChunks(int start, int end, int chunkFrames, IReadOnlyList<int> boundaries)
+    {
+        var segments = new List<(int Start, int End)>();
+        var cursor = start;
+        foreach (var boundary in boundaries)
+        {
+            if (boundary <= cursor || boundary >= end)
+            {
+                continue;
+            }
+
+            segments.Add((cursor, boundary));
+            cursor = boundary;
+        }
+
+        if (cursor < end)
+        {
+            segments.Add((cursor, end));
+        }
+
+        var chunks = new List<(int Start, int End)>();
+        foreach (var (segStart, segEnd) in segments)
+        {
+            for (var from = segStart; from < segEnd; from += chunkFrames)
+            {
+                var to = Math.Min(segEnd, from + chunkFrames);
+                chunks.Add((from, to));
+            }
+        }
+
+        return chunks;
+    }
+
+    private static List<(int StartChunk, int EndChunk)> CreateChunkBatches(
+        IReadOnlyList<(int Start, int End)> chunks,
+        IReadOnlyList<int> videoBoundaries,
+        int workerCount)
+    {
+        if (chunks.Count == 0)
+        {
+            return [];
+        }
+
+        if (workerCount <= 1 || chunks.Count <= workerCount)
+        {
+            var single = new List<(int StartChunk, int EndChunk)>(chunks.Count);
+            for (var i = 0; i < chunks.Count; i++)
+            {
+                single.Add((i, i + 1));
+            }
+            return single;
+        }
+
+        var boundarySet = videoBoundaries.Count > 0 ? new HashSet<int>(videoBoundaries) : null;
+        var maxBatchChunks = Math.Clamp(chunks.Count / Math.Max(2, workerCount * 2), 4, 12);
+        var batches = new List<(int StartChunk, int EndChunk)>();
+        var segStart = 0;
+        for (var i = 1; i <= chunks.Count; i++)
+        {
+            var isSegmentEnd = i == chunks.Count
+                || chunks[i].Start != chunks[i - 1].End
+                || (boundarySet is not null && boundarySet.Contains(chunks[i].Start));
+            if (!isSegmentEnd)
+            {
+                continue;
+            }
+
+            var segLen = i - segStart;
+            if (segLen <= maxBatchChunks)
+            {
+                batches.Add((segStart, i));
+            }
+            else
+            {
+                var subCount = (segLen + maxBatchChunks - 1) / maxBatchChunks;
+                var baseSize = segLen / subCount;
+                var rem = segLen % subCount;
+                var cursor = segStart;
+                for (var s = 0; s < subCount; s++)
+                {
+                    var len = baseSize + (s < rem ? 1 : 0);
+                    batches.Add((cursor, cursor + len));
+                    cursor += len;
+                }
+            }
+
+            segStart = i;
+        }
+
+        return batches;
+    }
+
     public static void Draw(ID2D1DeviceContext device, ID2D1Bitmap1 target, ITimelineSource source, Vector2 origin)
     {
         device.Target = target;

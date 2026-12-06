@@ -286,6 +286,10 @@ namespace
         uint64_t frameIndex = 0;
         bool writerInitialized = false;
         bool mp4Finalized = false;
+        bool packetMode = false;
+        bool forceNextIdr = false;
+        NvencPacketCallback packetCallback = nullptr;
+        void* packetUserData = nullptr;
         int codec = kCodecH264;
         FileWriter file;
         uint64_t mdatHeaderOffset = 0;
@@ -332,7 +336,7 @@ namespace
 
     std::vector<uint8_t> BuildAacSpecificConfig(int sampleRate, int channels);
     bool InitializeMp4Writer(EncoderState* state, int codec, const std::vector<uint8_t>& codecPrivate);
-    bool ProcessEncodedBitstream(EncoderState* state, const uint8_t* data, size_t size, NV_ENC_PIC_TYPE picType);
+    bool ProcessEncodedBitstream(EncoderState* state, const uint8_t* data, size_t size, NV_ENC_PIC_TYPE picType, uint64_t outputTimeStamp);
     bool ConsumeAsyncBitstream(EncoderState* state, size_t index);
     bool InitializeAsyncResources(EncoderState* state, uint32_t depth);
     void ReleaseAsyncResources(EncoderState* state);
@@ -2192,7 +2196,7 @@ namespace
         return output;
     }
 
-    bool ProcessEncodedBitstream(EncoderState* state, const uint8_t* data, size_t size, NV_ENC_PIC_TYPE picType)
+    bool ProcessEncodedBitstream(EncoderState* state, const uint8_t* data, size_t size, NV_ENC_PIC_TYPE picType, uint64_t outputTimeStamp)
     {
         if (!state || !data || size == 0)
         {
@@ -2216,6 +2220,15 @@ namespace
                 {
                     state->codecPrivate = codecPrivate;
                 }
+            }
+
+            if (state->packetMode)
+            {
+                if (state->packetCallback)
+                {
+                    state->packetCallback(state->packetUserData, outputTimeStamp, isKeyframe ? 1 : 0, buffer.data(), static_cast<uint32_t>(buffer.size()));
+                }
+                return true;
             }
 
             if (!state->writerInitialized)
@@ -2284,6 +2297,28 @@ namespace
                     isKeyframe = true;
                 }
             }
+        }
+
+        if (state->packetMode)
+        {
+            if (state->codecPrivate.empty())
+            {
+                std::vector<uint8_t> codecPrivate = hevc ? BuildHvcC(vps, sps, pps) : BuildAvcC(sps, pps);
+                if (!codecPrivate.empty())
+                {
+                    state->codecPrivate = std::move(codecPrivate);
+                }
+            }
+            auto sampleData = ConvertToLengthPrefixed(units, false);
+            if (sampleData.empty())
+            {
+                return true;
+            }
+            if (state->packetCallback)
+            {
+                state->packetCallback(state->packetUserData, outputTimeStamp, isKeyframe ? 1 : 0, sampleData.data(), static_cast<uint32_t>(sampleData.size()));
+            }
+            return true;
         }
 
         if (!state->writerInitialized)
@@ -2374,7 +2409,8 @@ namespace
                     ok = ProcessEncodedBitstream(state,
                         static_cast<uint8_t*>(lockBitstream.bitstreamBufferPtr),
                         lockBitstream.bitstreamSizeInBytes,
-                        lockBitstream.pictureType);
+                        lockBitstream.pictureType,
+                        lockBitstream.outputTimeStamp);
                 }
 
                 auto unlockStatus = state->funcs.nvEncUnlockBitstream(state->session, state->asyncBitstreams[index]);
@@ -2993,6 +3029,11 @@ namespace
         pic.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         pic.inputTimeStamp = state->frameIndex++;
         pic.inputDuration = 1;
+        if (state->forceNextIdr)
+        {
+            pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
+            state->forceNextIdr = false;
+        }
 
         status = state->funcs.nvEncEncodePicture(state->session, &pic);
         state->funcs.nvEncUnmapInputResource(state->session, map.mappedResource);
@@ -3025,7 +3066,8 @@ namespace
         bool ok = ProcessEncodedBitstream(state,
             static_cast<uint8_t*>(lockBitstream.bitstreamBufferPtr),
             lockBitstream.bitstreamSizeInBytes,
-            lockBitstream.pictureType);
+            lockBitstream.pictureType,
+            lockBitstream.outputTimeStamp);
 
         status = state->funcs.nvEncUnlockBitstream(state->session, state->bitstream);
         if (!CheckStatus(state, status, L"nvEncUnlockBitstream failed"))
@@ -3662,5 +3704,180 @@ const wchar_t* NvencGetLastError(void* handle)
     {
         return L"";
     }
+    std::lock_guard<std::mutex> lock(state->errorMutex);
     return state->lastError.c_str();
+}
+
+void* NvencPacketEncoderCreate(ID3D11Device* device, int width, int height, int fps, int bitrateKbps, int codec, int quality, int fastPreset, int rateControlMode, int maxBitrateKbps, int bufferFormat, int hevcAsync, int enableDebugLog, NvencPacketCallback callback, void* userData)
+{
+    if (!device || !callback)
+    {
+        return nullptr;
+    }
+
+    auto* state = new EncoderState();
+    state->packetMode = true;
+    state->packetCallback = callback;
+    state->packetUserData = userData;
+    state->logEnabled = enableDebugLog != 0;
+    state->mp4Finalized = true;
+
+    if (!InitializeEncoder(state, device, width, height, fps, bitrateKbps, codec, quality, fastPreset, rateControlMode, maxBitrateKbps, static_cast<NV_ENC_BUFFER_FORMAT>(bufferFormat), hevcAsync, nullptr))
+    {
+        return state;
+    }
+
+    return state;
+}
+
+void* NvencPacketEncoderCreateWithOptions(ID3D11Device* device, int width, int height, int fps, int bufferFormat, int hevcAsync, int enableDebugLog, const NvencEncoderOptions* options, NvencPacketCallback callback, void* userData)
+{
+    if (!device || !options || !callback)
+    {
+        return nullptr;
+    }
+
+    auto* state = new EncoderState();
+    state->packetMode = true;
+    state->packetCallback = callback;
+    state->packetUserData = userData;
+    state->logEnabled = enableDebugLog != 0;
+    state->mp4Finalized = true;
+
+    if (options->version != 1 || options->size < static_cast<int>(sizeof(NvencEncoderOptions)))
+    {
+        SetError(state, L"NVEncC option structure version mismatch. Reinstall the plug-in.");
+        return state;
+    }
+
+    if (!InitializeEncoder(state, device, width, height, fps,
+        options->bitrateKbps, options->codec, 1, 0,
+        options->rateControl == NV_ENC_PARAMS_RC_VBR ? 1 : 0,
+        options->maxBitrateKbps, static_cast<NV_ENC_BUFFER_FORMAT>(bufferFormat),
+        hevcAsync, options))
+    {
+        return state;
+    }
+
+    return state;
+}
+
+int NvencPacketEncoderBeginChunk(void* handle, uint64_t startFrameIndex)
+{
+    auto* state = reinterpret_cast<EncoderState*>(handle);
+    if (!state || !state->packetMode)
+    {
+        return 0;
+    }
+    state->frameIndex = startFrameIndex;
+    state->forceNextIdr = true;
+    return 1;
+}
+
+int NvencPacketEncoderFlushChunk(void* handle)
+{
+    auto* state = reinterpret_cast<EncoderState*>(handle);
+    if (!state || !state->packetMode)
+    {
+        return 0;
+    }
+    if (state->asyncEnabled)
+    {
+        return DrainAsyncBitstreams(state) ? 1 : 0;
+    }
+    return 1;
+}
+
+int NvencPacketEncoderGetCodecPrivate(void* handle, uint8_t* buffer, uint32_t capacity, uint32_t* outSize)
+{
+    auto* state = reinterpret_cast<EncoderState*>(handle);
+    if (!state || !outSize)
+    {
+        return 0;
+    }
+    *outSize = static_cast<uint32_t>(state->codecPrivate.size());
+    if (state->codecPrivate.empty())
+    {
+        return 0;
+    }
+    if (buffer && capacity >= state->codecPrivate.size())
+    {
+        memcpy(buffer, state->codecPrivate.data(), state->codecPrivate.size());
+        return 1;
+    }
+    return 0;
+}
+
+void* NvencMp4MuxerCreate(int width, int height, int fps, int codec, int enableDebugLog, const wchar_t* outputPath)
+{
+    if (!outputPath)
+    {
+        return nullptr;
+    }
+
+    auto* state = new EncoderState();
+    state->width = width;
+    state->height = height;
+    state->fps = fps;
+    state->codec = codec;
+    state->outputPath = outputPath;
+    state->logEnabled = enableDebugLog != 0;
+    OpenLog(state);
+    LogLine(state, L"create mp4 muxer (multi-session)");
+
+    std::vector<uint8_t> empty;
+    if (!InitializeMp4Writer(state, codec, empty))
+    {
+        return state;
+    }
+
+    return state;
+}
+
+int NvencMp4MuxerSetCodecPrivate(void* handle, const uint8_t* data, uint32_t size)
+{
+    auto* state = reinterpret_cast<EncoderState*>(handle);
+    if (!state || !data || size == 0)
+    {
+        return 0;
+    }
+    if (state->codecPrivate.empty())
+    {
+        state->codecPrivate.assign(data, data + size);
+    }
+    return 1;
+}
+
+int NvencMp4MuxerWriteVideoPacket(void* handle, const uint8_t* data, uint32_t size, int isKeyframe)
+{
+    auto* state = reinterpret_cast<EncoderState*>(handle);
+    if (!state || !data || size == 0)
+    {
+        return 0;
+    }
+    if (!state->writerStarted.load(std::memory_order_acquire))
+    {
+        StartWriterThread(state);
+    }
+    if (state->writerError)
+    {
+        return 0;
+    }
+    std::vector<uint8_t> payload(data, data + size);
+    {
+        std::lock_guard<std::mutex> lock(state->writerMutex);
+        state->sampleQueue.push_back({ std::move(payload), isKeyframe != 0, false, 0 });
+    }
+    state->writerCv.notify_one();
+    return 1;
+}
+
+int NvencMp4MuxerFinalize(void* handle)
+{
+    auto* state = reinterpret_cast<EncoderState*>(handle);
+    if (!state)
+    {
+        return 0;
+    }
+    return FinalizeMp4(state) ? 1 : 0;
 }

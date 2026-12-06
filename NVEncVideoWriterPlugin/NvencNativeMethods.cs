@@ -28,6 +28,14 @@ internal static class NvencNativeMethods
         public int MultiPass;
     }
 
+    [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
+    public delegate void NvencPacketCallback(
+        IntPtr userData,
+        ulong frameIndex,
+        int isKeyframe,
+        IntPtr data,
+        uint size);
+
     [DllImport("NvencNative.dll", CharSet = CharSet.Unicode)]
     public static extern IntPtr NvencCreate(
         IntPtr device,
@@ -74,4 +82,62 @@ internal static class NvencNativeMethods
 
     [DllImport("NvencNative.dll")]
     public static extern IntPtr NvencGetLastError(IntPtr handle);
+
+    [DllImport("NvencNative.dll")]
+    public static extern IntPtr NvencPacketEncoderCreate(
+        IntPtr device,
+        int width,
+        int height,
+        int fps,
+        int bitrateKbps,
+        int codec,
+        int quality,
+        int fastPreset,
+        int rateControlMode,
+        int maxBitrateKbps,
+        int bufferFormat,
+        int hevcAsync,
+        int enableDebugLog,
+        NvencPacketCallback callback,
+        IntPtr userData);
+
+    [DllImport("NvencNative.dll")]
+    public static extern IntPtr NvencPacketEncoderCreateWithOptions(
+        IntPtr device,
+        int width,
+        int height,
+        int fps,
+        int bufferFormat,
+        int hevcAsync,
+        int enableDebugLog,
+        ref NvencEncoderOptions options,
+        NvencPacketCallback callback,
+        IntPtr userData);
+
+    [DllImport("NvencNative.dll")]
+    public static extern int NvencPacketEncoderBeginChunk(IntPtr handle, ulong startFrameIndex);
+
+    [DllImport("NvencNative.dll")]
+    public static extern int NvencPacketEncoderFlushChunk(IntPtr handle);
+
+    [DllImport("NvencNative.dll")]
+    public static extern int NvencPacketEncoderGetCodecPrivate(IntPtr handle, byte[] buffer, uint capacity, out uint outSize);
+
+    [DllImport("NvencNative.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr NvencMp4MuxerCreate(
+        int width,
+        int height,
+        int fps,
+        int codec,
+        int enableDebugLog,
+        string outputPath);
+
+    [DllImport("NvencNative.dll")]
+    public static extern int NvencMp4MuxerSetCodecPrivate(IntPtr handle, byte[] data, uint size);
+
+    [DllImport("NvencNative.dll")]
+    public static extern int NvencMp4MuxerWriteVideoPacket(IntPtr handle, byte[] data, uint size, int isKeyframe);
+
+    [DllImport("NvencNative.dll")]
+    public static extern int NvencMp4MuxerFinalize(IntPtr handle);
 }
