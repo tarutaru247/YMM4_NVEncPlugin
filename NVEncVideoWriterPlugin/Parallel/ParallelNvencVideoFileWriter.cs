@@ -62,6 +62,8 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
         }
     }
 
+    private const int MaxAudioLeadFrames = 30;
+
     private readonly NvencVideoFileWriter _innerWriter;
     private readonly Scene _scene;
     private readonly ParallelRenderPlanner.Plan _plan;
@@ -161,10 +163,20 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
 
     public void WriteAudio(float[] samples)
     {
-        Interlocked.Increment(ref _audioFramesReceived);
+        var audioIndex = Interlocked.Increment(ref _audioFramesReceived);
 
+        // Pace WriteAudio with actual video encoding progress so YMM4's progress bar
+        // stays accurate and clicking Cancel immediately interrupts the export loop.
         lock (_sync)
         {
+            while (audioIndex - (_nextOutputFrame - _plan.Start) > MaxAudioLeadFrames
+                && _encodeError is null
+                && !_aborted
+                && !_cancellation.IsCancellationRequested)
+            {
+                Monitor.Wait(_sync);
+            }
+
             if (_encodeError is not null)
             {
                 throw new InvalidOperationException("並列 NVENC 出力でエラーが発生しました。", _encodeError);

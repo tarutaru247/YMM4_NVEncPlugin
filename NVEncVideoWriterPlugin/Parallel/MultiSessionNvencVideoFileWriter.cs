@@ -112,6 +112,7 @@ internal sealed class MultiSessionNvencVideoFileWriter : IVideoFileWriter
     }
 
     private const long MaxPendingPacketBytes = 256L * 1024 * 1024;
+    private const int MaxAudioLeadFrames = 30;
 
     private readonly string _outputPath;
     private readonly VideoInfo _videoInfo;
@@ -260,10 +261,21 @@ internal sealed class MultiSessionNvencVideoFileWriter : IVideoFileWriter
 
     public void WriteAudio(float[] samples)
     {
-        Interlocked.Increment(ref _audioFramesReceived);
+        var audioIndex = Interlocked.Increment(ref _audioFramesReceived);
 
+        // Pace WriteAudio with actual video encoding progress so YMM4's progress bar
+        // stays accurate and clicking Cancel immediately interrupts the export loop.
         lock (_sync)
         {
+            while (audioIndex - _nextOutputFrame > MaxAudioLeadFrames
+                && _muxError is null
+                && _workerError is null
+                && !_aborted
+                && !_cancellation.IsCancellationRequested)
+            {
+                Monitor.Wait(_sync);
+            }
+
             if (_muxError is not null)
             {
                 throw new InvalidOperationException("マルチセッション NVENC 出力でエラーが発生しました。", _muxError);
