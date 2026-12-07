@@ -33,14 +33,14 @@ public sealed class NvencVideoFileWriterPlugin : IVideoFileWriterPlugin
             return new NvencVideoFileWriter(path, videoInfo, snapshot);
         }
 
-        if (!YmmInternals.IsAvailable())
-        {
-            Log.Default.Write("[NVEncPlugin] 並列描画用の内部 API が利用できないため、通常方式で出力します。");
-            return new NvencVideoFileWriter(path, videoInfo, snapshot);
-        }
-
         try
         {
+            if (!YmmInternals.IsAvailable())
+            {
+                Log.Default.Write("[NVEncPlugin] 並列描画用の内部 API が利用できないため、通常方式で出力します。");
+                return new NvencVideoFileWriter(path, videoInfo, snapshot);
+            }
+
             if (!YmmInternals.TryLocateScene(videoInfo, out var scene, out var fromCommandLine, out var locateReason) || scene is null)
             {
                 Log.Default.Write($"[NVEncPlugin] 対象シーンを取得できないため通常方式で出力します: {locateReason}");

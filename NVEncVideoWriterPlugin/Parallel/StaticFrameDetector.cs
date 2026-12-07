@@ -238,13 +238,9 @@ internal sealed class StaticFrameDetector
                     || AreAnimatablesEqual(shapeAnimatable, prevItemFrame, currItemFrame, itemLength, _fps);
 
             case TachieItem:
-                if (renderedSource is null)
-                {
-                    return false;
-                }
-
-                itemSources ??= YmmInternals.CollectItemSources(renderedSource);
-                return itemSources.TryGetValue(item, out var tachieSource) && YmmInternals.IsTachieStatic(tachieSource);
+                // Tachie switching (lipsync/blinking/character layers) can change across frames
+                // even when static parameters appear unchanged; never skip frames with active tachie.
+                return false;
 
             default:
                 // VideoItem, EffectItem, SceneItem, custom plugin items etc. are never skipped.

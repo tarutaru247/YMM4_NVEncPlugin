@@ -135,6 +135,29 @@ internal sealed class NvencVideoFileWriter : IVideoFileWriter2, IDisposable
         }
     }
 
+    internal void Abort()
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
+
+        lock (_videoLock)
+        {
+            lock (_audioLock)
+            {
+                var handle = _encoderHandle;
+                if (handle != IntPtr.Zero)
+                {
+                    NvencNativeMethods.NvencDestroy(handle);
+                    Volatile.Write(ref _encoderHandle, IntPtr.Zero);
+                }
+            }
+        }
+    }
+
     public void Dispose()
     {
         if (_disposed)

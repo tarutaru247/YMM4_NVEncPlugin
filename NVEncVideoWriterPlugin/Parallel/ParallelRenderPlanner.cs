@@ -186,6 +186,12 @@ internal static class ParallelRenderPlanner
         }
 
         var batches = CreateChunkBatches(chunks, videoBoundaries, sessionCount);
+        sessionCount = Math.Min(sessionCount, batches.Count);
+        if (sessionCount < 2)
+        {
+            return new MultiSessionPlan(start, end, 1, chunks, [(0, chunks.Count)], [false], [], "few_batches");
+        }
+
         var batchRanges = new List<(int Start, int End)>(batches.Count);
         foreach (var (firstChunk, endChunk) in batches)
         {
@@ -497,6 +503,11 @@ internal static class ParallelRenderPlanner
             case TachieFaceItem face:
                 AddIfExternal(face.TachieFaceParameter, names);
                 CollectExternalEffects(face.TachieFaceEffects, names);
+                break;
+
+            case SceneItem:
+                // Child scenes can contain arbitrary items/plugins/effects not visible on the parent timeline.
+                names.Add("SceneItem");
                 break;
 
             case VoiceItem voice:

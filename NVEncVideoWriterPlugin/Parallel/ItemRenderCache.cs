@@ -439,28 +439,40 @@ internal sealed class ItemRenderCache(int frameWidth, int frameHeight) : IDispos
             {
                 bitmap = dc.CreateNotInitializedBitmap(width, height);
                 dc.Target = bitmap;
-                dc.BeginDraw();
                 try
                 {
-                    dc.Clear(new Color4(0, 0, 0, 0));
-                    dc.DrawImage(sourceImage, new Vector2(-left, -top));
+                    dc.BeginDraw();
+                    try
+                    {
+                        dc.Clear(new Color4(0, 0, 0, 0));
+                        dc.DrawImage(sourceImage, new Vector2(-left, -top));
+                    }
+                    finally
+                    {
+                        dc.EndDraw().CheckError();
+                    }
                 }
                 finally
                 {
-                    dc.EndDraw().CheckError();
                     dc.Target = null;
                 }
 
                 commandList = dc.CreateCommandList();
                 dc.Target = commandList;
-                dc.BeginDraw();
                 try
                 {
-                    dc.DrawImage(bitmap, new Vector2(left, top));
+                    dc.BeginDraw();
+                    try
+                    {
+                        dc.DrawImage(bitmap, new Vector2(left, top));
+                    }
+                    finally
+                    {
+                        dc.EndDraw().CheckError();
+                    }
                 }
                 finally
                 {
-                    dc.EndDraw().CheckError();
                     dc.Target = null;
                 }
 

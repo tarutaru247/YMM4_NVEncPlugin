@@ -156,7 +156,7 @@ internal sealed class NvencCommandLineOptions
                     throw Error("--bframes は現在の MP4 出力では安全に扱えないため未対応です。");
                 case "--lookahead":
                     Once("lookahead");
-                    result.LookaheadDepth = ParseInt(Value(), name, 0, 32);
+                    result.LookaheadDepth = ParseInt(Value(), name, 0, 31);
                     break;
                 case "--aq":
                     Once("aq");

@@ -240,6 +240,35 @@ internal sealed class MultiSessionNvencVideoFileWriter : IVideoFileWriter
         }
         catch
         {
+            lock (_sync)
+            {
+                _aborted = true;
+                _cancellation.Cancel();
+                Monitor.PulseAll(_sync);
+            }
+
+            if (_workerTasks is not null)
+            {
+                var started = new List<Task>(_workerTasks.Length);
+                foreach (var t in _workerTasks)
+                {
+                    if (t is not null)
+                    {
+                        started.Add(t);
+                    }
+                }
+                if (started.Count > 0)
+                {
+                    try
+                    {
+                        Task.WaitAll(started.ToArray());
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
             foreach (var w in createdWorkers)
             {
                 w.Dispose();
@@ -317,12 +346,13 @@ internal sealed class MultiSessionNvencVideoFileWriter : IVideoFileWriter
         _disposed = true;
         try
         {
+            Exception? failure;
             bool cancelled;
             lock (_sync)
             {
-                var failed = _muxError is not null || _workerError is not null;
-                cancelled = failed || Volatile.Read(ref _audioFramesReceived) < _totalFrames;
-                if (cancelled)
+                failure = _muxError ?? _workerError;
+                cancelled = Volatile.Read(ref _audioFramesReceived) < _totalFrames;
+                if (failure is not null || cancelled)
                 {
                     _aborted = true;
                     _cancellation.Cancel();
@@ -331,23 +361,38 @@ internal sealed class MultiSessionNvencVideoFileWriter : IVideoFileWriter
                 Monitor.PulseAll(_sync);
             }
 
-            if (cancelled)
+            if (failure is not null || cancelled)
             {
                 try
                 {
                     _muxTask.GetAwaiter().GetResult();
                 }
-                catch
+                catch (Exception ex)
                 {
+                    failure ??= ex;
                 }
             }
             else
             {
-                _muxTask.GetAwaiter().GetResult();
+                try
+                {
+                    _muxTask.GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
             }
 
             StopWorkers();
             DisposeWorkers();
+
+            lock (_sync)
+            {
+                failure ??= _muxError ?? _workerError;
+            }
+
+            var shouldAbort = failure is not null || cancelled;
 
             if (_muxerHandle != IntPtr.Zero)
             {
@@ -355,7 +400,7 @@ internal sealed class MultiSessionNvencVideoFileWriter : IVideoFileWriter
                 string finalizeError = string.Empty;
                 lock (_audioLock)
                 {
-                    if (!cancelled)
+                    if (!shouldAbort)
                     {
                         finalizeResult = NvencNativeMethods.NvencMp4MuxerFinalize(_muxerHandle);
                         if (finalizeResult == 0)
@@ -368,12 +413,17 @@ internal sealed class MultiSessionNvencVideoFileWriter : IVideoFileWriter
                     _muxerHandle = IntPtr.Zero;
                 }
 
-                if (!cancelled && finalizeResult == 0)
+                if (!shouldAbort && finalizeResult == 0)
                 {
                     throw new InvalidOperationException(string.IsNullOrWhiteSpace(finalizeError)
                         ? "マルチセッション NVENC の MP4 終了処理に失敗しました。"
                         : finalizeError);
                 }
+            }
+
+            if (failure is not null)
+            {
+                throw new InvalidOperationException("マルチセッション NVENC 出力でエラーが発生しました。", failure);
             }
 
             _stopwatch.Stop();

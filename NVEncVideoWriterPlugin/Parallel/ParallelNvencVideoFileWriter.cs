@@ -149,6 +149,35 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
         }
         catch
         {
+            lock (_sync)
+            {
+                _aborted = true;
+                _cancellation.Cancel();
+                Monitor.PulseAll(_sync);
+            }
+
+            if (_workerTasks is not null)
+            {
+                var started = new List<Task>(_workerTasks.Length);
+                foreach (var t in _workerTasks)
+                {
+                    if (t is not null)
+                    {
+                        started.Add(t);
+                    }
+                }
+                if (started.Count > 0)
+                {
+                    try
+                    {
+                        Task.WaitAll(started.ToArray());
+                    }
+                    catch
+                    {
+                    }
+                }
+            }
+
             DisposeGpuSlots();
             _outputDevices.Dispose();
             _cancellation.Dispose();
@@ -199,12 +228,13 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
         _disposed = true;
         try
         {
+            Exception? failure;
             bool cancelled;
             lock (_sync)
             {
-                var encodeFailed = _encodeError is not null;
-                cancelled = encodeFailed || Volatile.Read(ref _audioFramesReceived) < _totalFrames;
-                if (cancelled)
+                failure = _encodeError;
+                cancelled = Volatile.Read(ref _audioFramesReceived) < _totalFrames;
+                if (failure is not null || cancelled)
                 {
                     _aborted = true;
                     _cancellation.Cancel();
@@ -213,24 +243,47 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
                 Monitor.PulseAll(_sync);
             }
 
-            if (cancelled)
+            if (failure is not null || cancelled)
             {
                 try
                 {
                     _encodeTask.GetAwaiter().GetResult();
                 }
-                catch
+                catch (Exception ex)
                 {
-                    // Ignore encode errors after cancellation.
+                    failure ??= ex;
                 }
             }
             else
             {
-                _encodeTask.GetAwaiter().GetResult();
+                try
+                {
+                    _encodeTask.GetAwaiter().GetResult();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                }
+            }
+
+            lock (_sync)
+            {
+                failure ??= _encodeError;
             }
 
             StopWorkers();
             DisposeFallbackResources();
+
+            if (failure is not null || cancelled)
+            {
+                _innerWriter.Abort();
+                if (failure is not null)
+                {
+                    throw new InvalidOperationException("並列 NVENC 出力でエラーが発生しました。", failure);
+                }
+                return;
+            }
+
             _innerWriter.Dispose();
             _stopwatch.Stop();
             var skipped = Interlocked.Read(ref _skippedFrames);
@@ -245,6 +298,7 @@ internal sealed class ParallelNvencVideoFileWriter : IVideoFileWriter
         {
             StopWorkers();
             DisposeFallbackResources();
+            _innerWriter.Abort();
             DisposeGpuSlots();
             _outputDevices.Dispose();
             _cancellation.Dispose();

@@ -88,7 +88,9 @@ Windowsの「グラフィック設定」で `YukkuriMovieMaker.exe` を
 
 ## 必要環境
 - Windows 11
+- YukkuriMovieMaker4 v4.58.0.0 以降（.NET 11 対応版）
 - NVIDIA GPU と最新ドライバ
+- ソースコードからビルドする場合: .NET 11 SDK / Visual Studio 2022（C++ デスクトップ開発）
 
 AMD GPUやIntel GPUでは動作しません
 

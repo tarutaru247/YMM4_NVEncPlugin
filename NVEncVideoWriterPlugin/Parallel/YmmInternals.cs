@@ -57,8 +57,10 @@ internal static class YmmInternals
         CommandLineEncoderType?.GetMethod("PrepareScenesAsync", BindingFlags.NonPublic | BindingFlags.Public | BindingFlags.Static);
 
     private static readonly PropertyInfo? CharacterSettingsDefaultProp =
-        typeof(SettingsBase<>).MakeGenericType(CharacterSettingsType ?? typeof(object))
-            .GetProperty("Default", BindingFlags.Public | BindingFlags.Static);
+        CharacterSettingsType is not null
+            ? typeof(SettingsBase<>).MakeGenericType(CharacterSettingsType)
+                .GetProperty("Default", BindingFlags.Public | BindingFlags.Static)
+            : null;
     private static readonly PropertyInfo? CharacterSettingsLoadModeProp =
         CharacterSettingsType?.GetProperty("LoadMode", BindingFlags.Public | BindingFlags.Instance);
 

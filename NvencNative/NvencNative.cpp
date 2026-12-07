@@ -243,6 +243,7 @@ namespace
         std::vector<NV_ENC_OUTPUT_PTR> asyncBitstreams;
         std::vector<HANDLE> asyncEvents;
         std::vector<bool> asyncPending;
+        std::vector<NV_ENC_INPUT_PTR> asyncMappedInputs;
         uint32_t asyncDepth = 0;
         size_t asyncIndex = 0;
         bool asyncEnabled = false;
@@ -260,7 +261,8 @@ namespace
         NV_ENC_REGISTERED_PTR registeredNv12 = nullptr;
         std::vector<ID3D11Texture2D*> rgbTextures;
         std::vector<NV_ENC_REGISTERED_PTR> registeredRgbs;
-        size_t rgbSlotCursor = 0;
+        size_t lastEncodedRgbSlot = 0;
+        bool hasLastEncodedRgb = false;
         NV_ENC_REGISTERED_PTR lastEncodedRegistered = nullptr;
         NV_ENC_BUFFER_FORMAT lastEncodedBufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;
         std::mutex fileMutex;
@@ -268,6 +270,9 @@ namespace
         std::mutex errorMutex;
         std::mutex writerMutex;
         std::condition_variable writerCv;
+        std::condition_variable writerSpaceCv;
+        size_t sampleQueueBytes = 0;
+        static constexpr size_t kMaxSampleQueueBytes = 256u * 1024u * 1024u;
         std::thread writerThread;
         std::atomic_bool writerStarted = false;
         bool writerStop = false;
@@ -352,6 +357,7 @@ namespace
     ID3D11Texture2D* ConvertToNv12(EncoderState* state, ID3D11Texture2D* texture);
     void StartWriterThread(EncoderState* state);
     void StopWriterThread(EncoderState* state);
+    bool EnqueueSample(EncoderState* state, std::vector<uint8_t>&& payload, bool keyframe, bool isAudio, uint32_t audioDuration);
 
     void SetError(EncoderState* state, const std::wstring& message)
     {
@@ -791,11 +797,13 @@ namespace
                 }
 
                 std::vector<uint8_t> payload(data, data + curLen);
+                if (!EnqueueSample(state, std::move(payload), false, true, 1024))
                 {
-                    std::lock_guard<std::mutex> lock(state->writerMutex);
-                    state->sampleQueue.push_back({ std::move(payload), false, true, 1024 });
+                    outBuffer->Unlock();
+                    outBuffer->Release();
+                    outSample->Release();
+                    return false;
                 }
-                state->writerCv.notify_one();
             }
 
             outBuffer->Unlock();
@@ -1466,7 +1474,11 @@ namespace
             return false;
         }
 
-        state->file.Seek(fileSize);
+        if (!state->file.Flush() || !state->file.Seek(fileSize))
+        {
+            SetError(state, L"Failed to flush final MP4 data.");
+            return false;
+        }
         state->file.Close();
         state->mp4Finalized = true;
         LogLine(state, L"finalize mp4 done");
@@ -2247,12 +2259,7 @@ namespace
             {
                 return false;
             }
-            {
-                std::lock_guard<std::mutex> lock(state->writerMutex);
-                state->sampleQueue.push_back({ std::move(buffer), isKeyframe, false, 0 });
-            }
-            state->writerCv.notify_one();
-            return true;
+            return EnqueueSample(state, std::move(buffer), isKeyframe, false, 0);
         }
 
         auto units = ParseAnnexB(buffer.data(), buffer.size(), hevc);
@@ -2356,12 +2363,7 @@ namespace
         {
             return false;
         }
-        {
-            std::lock_guard<std::mutex> lock(state->writerMutex);
-            state->sampleQueue.push_back({ std::move(sampleData), isKeyframe, false, 0 });
-        }
-        state->writerCv.notify_one();
-        return true;
+        return EnqueueSample(state, std::move(sampleData), isKeyframe, false, 0);
     }
 
     bool ConsumeAsyncBitstream(EncoderState* state, size_t index)
@@ -2419,6 +2421,11 @@ namespace
                     return false;
                 }
 
+                if (index < state->asyncMappedInputs.size() && state->asyncMappedInputs[index])
+                {
+                    state->funcs.nvEncUnmapInputResource(state->session, state->asyncMappedInputs[index]);
+                    state->asyncMappedInputs[index] = nullptr;
+                }
                 state->asyncPending[index] = false;
                 return ok;
             }
@@ -2455,9 +2462,11 @@ namespace
         state->asyncBitstreams.clear();
         state->asyncEvents.clear();
         state->asyncPending.clear();
+        state->asyncMappedInputs.clear();
         state->asyncBitstreams.resize(depth, nullptr);
         state->asyncEvents.resize(depth, nullptr);
         state->asyncPending.resize(depth, false);
+        state->asyncMappedInputs.resize(depth, nullptr);
 
         for (uint32_t i = 0; i < depth; ++i)
         {
@@ -2506,6 +2515,16 @@ namespace
         {
             return;
         }
+
+        for (size_t i = 0; i < state->asyncMappedInputs.size(); ++i)
+        {
+            if (state->asyncMappedInputs[i])
+            {
+                state->funcs.nvEncUnmapInputResource(state->session, state->asyncMappedInputs[i]);
+                state->asyncMappedInputs[i] = nullptr;
+            }
+        }
+        state->asyncMappedInputs.clear();
 
         for (size_t i = 0; i < state->asyncBitstreams.size(); ++i)
         {
@@ -2755,6 +2774,11 @@ namespace
         state->initParams.reportSliceOffsets = 0;
         state->initParams.enableSubFrameWrite = 0;
         const bool allowAsync = (codec == kCodecH264) || (codec == kCodecAv1) || (codec == kCodecHevc && hevcAsyncOptIn);
+        if (!allowAsync && advancedOptions && advancedOptions->lookaheadDepth > 0)
+        {
+            SetError(state, L"Sync mode (H.265 stability) does not support --lookahead. Enable H.265 async mode.");
+            return false;
+        }
         state->initParams.enableEncodeAsync = allowAsync ? 1 : 0;
         state->initParams.encodeConfig = &state->config;
 
@@ -2904,11 +2928,36 @@ namespace
         return true;
     }
 
-    bool SubmitRegisteredResource(EncoderState* state, NV_ENC_REGISTERED_PTR registered, NV_ENC_BUFFER_FORMAT usedBufferFormat);
+    bool SubmitRegisteredResource(EncoderState* state, NV_ENC_REGISTERED_PTR registered, NV_ENC_BUFFER_FORMAT usedBufferFormat, size_t asyncSlot);
+
+    bool AcquireNextAsyncSlot(EncoderState* state, size_t& outSlot)
+    {
+        outSlot = 0;
+        if (!state->asyncEnabled || state->asyncBitstreams.empty())
+        {
+            return true;
+        }
+        outSlot = state->asyncIndex % state->asyncBitstreams.size();
+        if (state->asyncPending[outSlot])
+        {
+            // Wait for and unmap this slot BEFORE touching rgbTextures[outSlot].
+            if (!ConsumeAsyncBitstream(state, outSlot))
+            {
+                return false;
+            }
+        }
+        return true;
+    }
 
     bool EncodeTexture(EncoderState* state, ID3D11Texture2D* texture)
     {
         if (!state || !texture)
+        {
+            return false;
+        }
+
+        size_t slot = 0;
+        if (!AcquireNextAsyncSlot(state, slot))
         {
             return false;
         }
@@ -2947,17 +2996,12 @@ namespace
                 }
                 registered = state->registeredNv12;
                 usedBufferFormat = state->bufferFormat;
+                state->hasLastEncodedRgb = false;
             }
         }
 
         if (!registered)
         {
-            const size_t poolSize = state->asyncEnabled && !state->asyncBitstreams.empty()
-                ? state->asyncBitstreams.size()
-                : 1;
-            const size_t slot = state->rgbSlotCursor % poolSize;
-            state->rgbSlotCursor = (slot + 1) % poolSize;
-
             if (!EnsureRgbResource(state, texture, slot))
             {
                 SetError(state, L"Failed to prepare RGB input resource.");
@@ -2968,11 +3012,13 @@ namespace
             state->deviceContext->Flush();
             registered = state->registeredRgbs[slot];
             usedBufferFormat = state->bufferFormat;
+            state->lastEncodedRgbSlot = slot;
+            state->hasLastEncodedRgb = true;
         }
 
         state->lastEncodedRegistered = registered;
         state->lastEncodedBufferFormat = usedBufferFormat;
-        return SubmitRegisteredResource(state, registered, usedBufferFormat);
+        return SubmitRegisteredResource(state, registered, usedBufferFormat, slot);
     }
 
     bool EncodeRepeatFrame(EncoderState* state)
@@ -2983,10 +3029,41 @@ namespace
             return false;
         }
 
-        return SubmitRegisteredResource(state, state->lastEncodedRegistered, state->lastEncodedBufferFormat);
+        size_t slot = 0;
+        if (!AcquireNextAsyncSlot(state, slot))
+        {
+            return false;
+        }
+
+        NV_ENC_REGISTERED_PTR registered = state->lastEncodedRegistered;
+        NV_ENC_BUFFER_FORMAT usedBufferFormat = state->lastEncodedBufferFormat;
+        if (state->asyncEnabled && state->hasLastEncodedRgb
+            && state->lastEncodedRgbSlot < state->rgbTextures.size()
+            && state->rgbTextures[state->lastEncodedRgbSlot])
+        {
+            // Copy into this slot's dedicated RGB texture so each in-flight async encode owns its own mapped resource.
+            ID3D11Texture2D* prevTex = state->rgbTextures[state->lastEncodedRgbSlot];
+            if (slot != state->lastEncodedRgbSlot)
+            {
+                if (!EnsureRgbResource(state, prevTex, slot))
+                {
+                    SetError(state, L"Failed to prepare RGB repeat resource.");
+                    return false;
+                }
+                state->deviceContext->CopyResource(state->rgbTextures[slot], prevTex);
+                state->deviceContext->Flush();
+            }
+            registered = state->registeredRgbs[slot];
+            usedBufferFormat = state->bufferFormat;
+            state->lastEncodedRgbSlot = slot;
+            state->lastEncodedRegistered = registered;
+            state->lastEncodedBufferFormat = usedBufferFormat;
+        }
+
+        return SubmitRegisteredResource(state, registered, usedBufferFormat, slot);
     }
 
-    bool SubmitRegisteredResource(EncoderState* state, NV_ENC_REGISTERED_PTR registered, NV_ENC_BUFFER_FORMAT usedBufferFormat)
+    bool SubmitRegisteredResource(EncoderState* state, NV_ENC_REGISTERED_PTR registered, NV_ENC_BUFFER_FORMAT usedBufferFormat, size_t asyncSlot)
     {
         if (!state || !registered)
         {
@@ -3008,18 +3085,8 @@ namespace
         pic.bufferFmt = usedBufferFormat;
         pic.inputWidth = state->width;
         pic.inputHeight = state->height;
-        size_t asyncSlot = 0;
         if (state->asyncEnabled)
         {
-            asyncSlot = state->asyncIndex % state->asyncBitstreams.size();
-            if (state->asyncPending[asyncSlot])
-            {
-                if (!ConsumeAsyncBitstream(state, asyncSlot))
-                {
-                    state->funcs.nvEncUnmapInputResource(state->session, map.mappedResource);
-                    return false;
-                }
-            }
             pic.outputBitstream = state->asyncBitstreams[asyncSlot];
             pic.completionEvent = state->asyncEvents[asyncSlot];
         }
@@ -3037,24 +3104,30 @@ namespace
         }
 
         status = state->funcs.nvEncEncodePicture(state->session, &pic);
-        state->funcs.nvEncUnmapInputResource(state->session, map.mappedResource);
         if (status == NV_ENC_ERR_NEED_MORE_INPUT)
         {
             LogLine(state, L"encode needs more input");
             if (state->asyncEnabled)
             {
+                state->asyncMappedInputs[asyncSlot] = map.mappedResource;
                 state->asyncPending[asyncSlot] = true;
                 state->asyncIndex = (asyncSlot + 1) % state->asyncBitstreams.size();
+            }
+            else
+            {
+                state->funcs.nvEncUnmapInputResource(state->session, map.mappedResource);
             }
             return true;
         }
         if (!CheckStatus(state, status, L"nvEncEncodePicture failed"))
         {
+            state->funcs.nvEncUnmapInputResource(state->session, map.mappedResource);
             return false;
         }
 
         if (state->asyncEnabled)
         {
+            state->asyncMappedInputs[asyncSlot] = map.mappedResource;
             state->asyncPending[asyncSlot] = true;
             state->asyncIndex = (asyncSlot + 1) % state->asyncBitstreams.size();
             return true;
@@ -3066,6 +3139,7 @@ namespace
         status = state->funcs.nvEncLockBitstream(state->session, &lockBitstream);
         if (!CheckStatus(state, status, L"nvEncLockBitstream failed"))
         {
+            state->funcs.nvEncUnmapInputResource(state->session, map.mappedResource);
             return false;
         }
 
@@ -3076,6 +3150,7 @@ namespace
             lockBitstream.outputTimeStamp);
 
         status = state->funcs.nvEncUnlockBitstream(state->session, state->bitstream);
+        state->funcs.nvEncUnmapInputResource(state->session, map.mappedResource);
         if (!CheckStatus(state, status, L"nvEncUnlockBitstream failed"))
         {
             return false;
@@ -3314,7 +3389,16 @@ namespace
                     }
                     sample = std::move(state->sampleQueue.front());
                     state->sampleQueue.pop_front();
+                    if (state->sampleQueueBytes >= sample.data.size())
+                    {
+                        state->sampleQueueBytes -= sample.data.size();
+                    }
+                    else
+                    {
+                        state->sampleQueueBytes = 0;
+                    }
                 }
+                state->writerSpaceCv.notify_all();
 
                 if (sample.data.empty())
                 {
@@ -3327,6 +3411,7 @@ namespace
                 {
                     SetError(state, L"Failed to write sample data.");
                     state->writerError = true;
+                    state->writerSpaceCv.notify_all();
                     break;
                 }
                 if (sample.isAudio)
@@ -3362,12 +3447,41 @@ namespace
             state->writerStop = true;
         }
         state->writerCv.notify_all();
+        state->writerSpaceCv.notify_all();
         if (state->writerThread.joinable())
         {
             state->writerThread.join();
         }
         state->writerStarted.store(false, std::memory_order_release);
         LogLine(state, L"writer thread stopped");
+    }
+
+    bool EnqueueSample(EncoderState* state, std::vector<uint8_t>&& payload, bool keyframe, bool isAudio, uint32_t audioDuration)
+    {
+        if (!state || payload.empty())
+        {
+            return true;
+        }
+        if (state->writerError)
+        {
+            return false;
+        }
+        const size_t sz = payload.size();
+        {
+            std::unique_lock<std::mutex> lock(state->writerMutex);
+            state->writerSpaceCv.wait(lock, [state, sz]()
+            {
+                return state->writerStop || state->writerError || state->sampleQueue.empty() || (state->sampleQueueBytes + sz <= EncoderState::kMaxSampleQueueBytes);
+            });
+            if (state->writerStop || state->writerError)
+            {
+                return false;
+            }
+            state->sampleQueueBytes += sz;
+            state->sampleQueue.push_back({ std::move(payload), keyframe, isAudio, audioDuration });
+        }
+        state->writerCv.notify_one();
+        return true;
     }
 }
 
@@ -3588,11 +3702,7 @@ void NvencDestroy(void* handle)
     }
 
     LogLine(state, L"destroy");
-    if (!state->mp4Finalized)
-    {
-        DrainAsyncBitstreams(state);
-        FinalizeMp4(state);
-    }
+    StopWriterThread(state);
 
     if (state->session)
     {
@@ -3870,12 +3980,7 @@ int NvencMp4MuxerWriteVideoPacket(void* handle, const uint8_t* data, uint32_t si
         return 0;
     }
     std::vector<uint8_t> payload(data, data + size);
-    {
-        std::lock_guard<std::mutex> lock(state->writerMutex);
-        state->sampleQueue.push_back({ std::move(payload), isKeyframe != 0, false, 0 });
-    }
-    state->writerCv.notify_one();
-    return 1;
+    return EnqueueSample(state, std::move(payload), isKeyframe != 0, false, 0) ? 1 : 0;
 }
 
 int NvencMp4MuxerFinalize(void* handle)
