@@ -213,7 +213,7 @@ internal sealed class NvencCommandLineOptions
         {
             throw Error("--tune uhq は HEVC または AV1 で指定してください。");
         }
-        var maxQp = result.Codec == NvencCodec.AV1 ? 63 : 51;
+        var maxQp = result.Codec == NvencCodec.AV1 ? 255 : 51;
         if (result.RateControl == 0 && (result.QpI > maxQp || result.QpP > maxQp || result.QpB > maxQp))
         {
             throw Error($"{result.Codec} の QP は 0～{maxQp} で指定してください。");
@@ -264,7 +264,7 @@ internal sealed class NvencCommandLineOptions
         var parts = value.Split(':');
         if (parts.Length == 1)
         {
-            var qp = ParseInt(parts[0], "--cqp", 0, 63);
+            var qp = ParseInt(parts[0], "--cqp", 0, 255);
             return (qp, qp, qp);
         }
         if (parts.Length != 3)
@@ -272,9 +272,9 @@ internal sealed class NvencCommandLineOptions
             throw Error("--cqp は QP または I:P:B の形式で指定してください。");
         }
         return (
-            ParseInt(parts[0], "--cqp", 0, 63),
-            ParseInt(parts[1], "--cqp", 0, 63),
-            ParseInt(parts[2], "--cqp", 0, 63));
+            ParseInt(parts[0], "--cqp", 0, 255),
+            ParseInt(parts[1], "--cqp", 0, 255),
+            ParseInt(parts[2], "--cqp", 0, 255));
     }
 
     private static int ParseInt(string value, string name, int min, int max)

@@ -138,6 +138,8 @@ internal sealed class MultiSessionNvencVideoFileWriter : IVideoFileWriter
     private IntPtr _muxerHandle;
     private int _codecPrivateSet;
     private int _nextOutputFrame;
+    private int _completedFrames;
+    private int _audioWaiting;
     private int _activeWorkers;
     private int _audioFramesReceived;
     private long _pendingPacketBytes;
@@ -292,17 +294,26 @@ internal sealed class MultiSessionNvencVideoFileWriter : IVideoFileWriter
     {
         var audioIndex = Interlocked.Increment(ref _audioFramesReceived);
 
-        // Pace WriteAudio with actual video encoding progress so YMM4's progress bar
-        // stays accurate and clicking Cancel immediately interrupts the export loop.
+        // Pace WriteAudio with total completed frames across all workers so YMM4's progress bar
+        // and ETA reflect true parallel throughput while keeping Cancel responsive.
         lock (_sync)
         {
-            while (audioIndex - _nextOutputFrame > MaxAudioLeadFrames
-                && _muxError is null
-                && _workerError is null
-                && !_aborted
-                && !_cancellation.IsCancellationRequested)
+            Interlocked.Increment(ref _audioWaiting);
+            try
             {
-                Monitor.Wait(_sync);
+                while (audioIndex - Volatile.Read(ref _completedFrames) > MaxAudioLeadFrames
+                    && _muxError is null
+                    && _workerError is null
+                    && _activeWorkers > 0
+                    && !_aborted
+                    && !_cancellation.IsCancellationRequested)
+                {
+                    Monitor.Wait(_sync);
+                }
+            }
+            finally
+            {
+                Interlocked.Decrement(ref _audioWaiting);
             }
 
             if (_muxError is not null)
@@ -628,6 +639,15 @@ internal sealed class MultiSessionNvencVideoFileWriter : IVideoFileWriter
                             if (NvencNativeMethods.NvencEncodeRepeat(worker.EncoderHandle) == 0)
                             {
                                 throw new InvalidOperationException(GetNativeError(worker.EncoderHandle));
+                            }
+                        }
+
+                        Interlocked.Increment(ref _completedFrames);
+                        if (Volatile.Read(ref _audioWaiting) > 0)
+                        {
+                            lock (_sync)
+                            {
+                                Monitor.PulseAll(_sync);
                             }
                         }
                     }
