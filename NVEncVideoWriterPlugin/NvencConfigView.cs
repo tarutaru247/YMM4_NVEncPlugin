@@ -219,7 +219,7 @@ internal sealed class NvencConfigView : UserControl
 
         panel.Children.Add(new TextBlock
         {
-            Text = "対応するエンコーダー設定だけを指定できます。入力・出力・音声・VPP の指定や未知のオプションは、安全のためエラーになります。省略した項目には上の設定値を使用します。",
+            Text = "NVEncC 互換のエンコーダー設定・HDR10（10bit / 色空間 / メタデータ / --vpp-ngx-truehdr）・音声設定などを指定できます。入出力ファイル指定（-i / -o）は YMM4 が管理するため指定できません。省略した項目には上の設定値を使用します。",
             TextWrapping = TextWrapping.Wrap,
             Margin = new Thickness(0, 0, 0, 6),
         });
@@ -232,7 +232,7 @@ internal sealed class NvencConfigView : UserControl
             VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
             MinHeight = 72,
             IsEnabled = _settings.UseCommandLine,
-            ToolTip = "例: --codec hevc --preset p7 --vbr 12000 --max-bitrate 18000 --lookahead 16 --aq --aq-temporal",
+            ToolTip = "例: -c hevc -u p7 --output-depth 10 --profile main10 --tier high --colormatrix bt2020nc --colorprim bt2020 --transfer smpte2084 --vpp-ngx-truehdr",
         };
         _commandLineTextBox.TextChanged += (_, _) => _settings.CommandLine = _commandLineTextBox.Text;
         panel.Children.Add(_commandLineTextBox);

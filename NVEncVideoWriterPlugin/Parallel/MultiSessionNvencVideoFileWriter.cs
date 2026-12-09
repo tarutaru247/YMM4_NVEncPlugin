@@ -177,13 +177,29 @@ internal sealed class MultiSessionNvencVideoFileWriter : IVideoFileWriter
         _origin = new Vector2(_width / 2f, _height / 2f);
 
         var codecInt = ResolveCodecInt(settings, videoInfo);
-        _muxerHandle = NvencNativeMethods.NvencMp4MuxerCreate(
-            _width,
-            _height,
-            Math.Max(1, videoInfo.FPS),
-            codecInt,
-            settings.EnableDebugLog ? 1 : 0,
-            outputPath);
+        if (settings.UseCommandLine)
+        {
+            var parsed = NvencCommandLineOptions.Parse(settings.CommandLine, settings, GetTargetBitrateKbps(settings, videoInfo));
+            var muxOptions = parsed.ToNativeOptions();
+            _muxerHandle = NvencNativeMethods.NvencMp4MuxerCreateWithOptions(
+                _width,
+                _height,
+                Math.Max(1, videoInfo.FPS),
+                codecInt,
+                settings.EnableDebugLog ? 1 : 0,
+                outputPath,
+                ref muxOptions);
+        }
+        else
+        {
+            _muxerHandle = NvencNativeMethods.NvencMp4MuxerCreate(
+                _width,
+                _height,
+                Math.Max(1, videoInfo.FPS),
+                codecInt,
+                settings.EnableDebugLog ? 1 : 0,
+                outputPath);
+        }
         if (_muxerHandle == IntPtr.Zero)
         {
             throw new InvalidOperationException("MP4 Muxer の初期化に失敗しました。");
@@ -520,11 +536,12 @@ internal sealed class MultiSessionNvencVideoFileWriter : IVideoFileWriter
 
                 if (packet.Data.Length > 0)
                 {
-                    var res = NvencNativeMethods.NvencMp4MuxerWriteVideoPacket(
+                    var res = NvencNativeMethods.NvencMp4MuxerWriteVideoPacketWithPts(
                         _muxerHandle,
                         packet.Data,
                         (uint)packet.Data.Length,
-                        packet.IsKeyframe ? 1 : 0);
+                        packet.IsKeyframe ? 1 : 0,
+                        _nextOutputFrame - 1);
                     if (res == 0)
                     {
                         throw new InvalidOperationException(GetNativeError(_muxerHandle));
@@ -753,33 +770,7 @@ internal sealed class MultiSessionNvencVideoFileWriter : IVideoFileWriter
         if (settings.UseCommandLine)
         {
             var commandLine = NvencCommandLineOptions.Parse(settings.CommandLine, settings, bitrate);
-            var options = new NvencNativeMethods.NvencEncoderOptions
-            {
-                Version = 1,
-                Size = Marshal.SizeOf<NvencNativeMethods.NvencEncoderOptions>(),
-                Codec = commandLine.Codec switch
-                {
-                    NvencCodec.H265 => 1,
-                    NvencCodec.AV1 => 2,
-                    _ => 0,
-                },
-                Preset = commandLine.Preset,
-                Tuning = commandLine.Tuning,
-                RateControl = commandLine.RateControl,
-                BitrateKbps = commandLine.BitrateKbps,
-                MaxBitrateKbps = commandLine.MaxBitrateKbps,
-                VbvBufferSizeKbps = commandLine.VbvBufferSizeKbps,
-                QpI = commandLine.QpI,
-                QpP = commandLine.QpP,
-                QpB = commandLine.QpB,
-                GopLength = commandLine.GopLength,
-                Reserved = 0,
-                LookaheadDepth = commandLine.LookaheadDepth,
-                SpatialAq = commandLine.SpatialAq,
-                TemporalAq = commandLine.TemporalAq,
-                AqStrength = commandLine.AqStrength,
-                MultiPass = commandLine.MultiPass,
-            };
+            var options = commandLine.ToNativeOptions();
 
             return NvencNativeMethods.NvencPacketEncoderCreateWithOptions(
                 device.NativePointer,

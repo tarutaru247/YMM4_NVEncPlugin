@@ -74,16 +74,19 @@ v2.0 から、NVENC の非同期ハードウェアエンコードに加えて **
 
 対応オプション:
 
-- `-c`, `--codec`: `h264`, `hevc`, `av1`
-- `-u`, `--preset`: `p1`～`p7`（`performance`, `default`, `quality` も使用可能）
-- `--tune`: `hq`, `uhq`, `ll`, `ull`, `lossless`
-- `--cbr`, `--vbr`, `--cbrhq`, `--vbrhq`: ビットレート（kbps）
-- `--cqp`: `QP` または `I:P:B`
-- `--max-bitrate`, `--vbv-bufsize`, `--gop-len`
-- `--lookahead`, `--aq`, `--no-aq`, `--aq-temporal`, `--no-aq-temporal`, `--aq-strength`
-- `--multipass`: `none`, `2pass-quarter`, `2pass-full`
+- **基本 / コーデック**: `-c`, `--codec` (`h264`, `hevc`, `av1`)
+- **プリセット / チューン**: `-u`, `--preset` (`p1`～`p7`, `performance`, `default`, `quality`), `--tune` (`hq`, `uhq`, `ll`, `ull`, `lossless`)
+- **レート制御 / 品質**: `--cbr`, `--vbr`, `--cbrhq`, `--vbrhq`, `--qvbr`, `--vbr-quality`, `--cqp`, `--lossless`
+- **ビットレート / QP / VBV**: `--max-bitrate`, `--vbv-bufsize`, `--vbv-init`, `--qp-min`, `--qp-max`, `--qp-init`, `--chroma-qp-offset`
+- **GOP / フレーム構造**: `--gop-len`, `-b`, `--bframes`, `--bref-mode`, `--ref`, `--strict-gop`, `--nonrefp`, `--lookahead`, `--lookahead-level`, `--tf-level`, `--weightp`, `--mv-precision`
+- **AQ / マルチパス**: `--aq`, `--no-aq`, `--aq-temporal`, `--no-aq-temporal`, `--aq-strength`, `--multipass` (`none`, `2pass-quarter`, `2pass-full`)
+- **プロファイル / レベル / 深度 / 形式**: `--output-depth` (`8`, `10`), `--output-csp` (`yuv420`, `yuv444`), `--profile`, `--level`, `--tier`, `--cabac`, `--cavlc`, `--deblock`, `--no-deblock`, `--aud`, `--pic-struct`, `--repeat-headers`, `--bluray`, `--cu-min`, `--cu-max`, `--part-size-min`, `--part-size-max`, `--tiles`, `--sar`
+- **HDR10 / 色空間 / コンテナ**: `--colorrange`, `--colorprim`, `--transfer`, `--colormatrix`, `--videoformat`, `--chromaloc`, `--master-display`, `--max-cll`, `--video-tag`
+- **HDR 変換 VPP**: `--vpp-ngx-truehdr`（`contrast`, `saturation`, `middlegray`, `maxluminance` 指定対応。D3D11 GPU シェーダーにより SDR→10bit HDR10 PQ/BT.2020 変換を実行）
+- **音声**: `--audio-codec` (`aac`, `none`), `--audio-bitrate`（Windows Media Foundation AAC エンコーダの上限を超える値は対応最大値へ自動フォールバック）
+- **互換オプション**: `--avhw` / `--avsw` など YMM4 からの GPU 入力では不要なデコーダー系オプションはエラーにせず無視します
 
-指定を省略した項目には通常画面の設定値が使われます。YMM4 が映像・音声・出力先を管理するため、NVEncC の入力、出力、音声、VPP オプションには対応していません。また、現在の MP4 出力で安全な表示順を保証できない `--bframes` も受け付けません。未対応・重複・範囲外の指定は、外部プログラムへ渡さずエンコード開始時にエラーとして報告します。
+指定を省略した項目には通常画面の設定値が使われます。YMM4 が入出力ファイルを管理するため、`-i` / `--input` / `-o` / `--output` は指定できません。未対応・重複・範囲外の指定は、エンコード開始時にエラーとして報告します。
 
 ## GPUの選択について
 このプラグインは、YMM4本体が使用するGPUをそのまま利用します。  

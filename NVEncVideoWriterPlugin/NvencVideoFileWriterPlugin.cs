@@ -108,8 +108,8 @@ public sealed class NvencVideoFileWriterPlugin : IVideoFileWriterPlugin
         {
             var bitrate = settings.RateControl == NvencRateControl.YouTubeRecommended ? 12000 : Math.Clamp(settings.BitrateKbps, 100, 200000);
             var parsed = NvencCommandLineOptions.Parse(settings.CommandLine, settings, bitrate);
-            // Multi-session chunk flush assumes no multi-frame lookahead delay across chunk boundaries.
-            return parsed.LookaheadDepth <= 0;
+            // Multi-session chunk flush assumes no multi-frame lookahead or B-frame reorder delay across chunk boundaries.
+            return parsed.LookaheadDepth <= 0 && parsed.BFrames <= 0;
         }
         catch
         {

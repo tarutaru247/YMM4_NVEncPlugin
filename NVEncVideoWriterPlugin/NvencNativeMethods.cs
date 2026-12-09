@@ -20,12 +20,95 @@ internal static class NvencNativeMethods
         public int QpP;
         public int QpB;
         public int GopLength;
-        public int Reserved;
+        public int BFrames;
         public int LookaheadDepth;
         public int SpatialAq;
         public int TemporalAq;
         public int AqStrength;
         public int MultiPass;
+
+        // v2 extended options
+        public int Lossless;
+        public int TargetQualityX256;
+        public int EnableMinQp;
+        public int MinQpI;
+        public int MinQpP;
+        public int MinQpB;
+        public int EnableMaxQp;
+        public int MaxQpI;
+        public int MaxQpP;
+        public int MaxQpB;
+        public int EnableInitQp;
+        public int InitQpI;
+        public int InitQpP;
+        public int InitQpB;
+        public int VbvInitialDelayKbps;
+        public int StrictGop;
+        public int NonRefP;
+        public int LookaheadLevel;
+        public int WeightedPred;
+        public int MvPrecision;
+        public int CbQpOffset;
+        public int CrQpOffset;
+
+        public int OutputDepth;
+        public int OutputCsp;
+        public int Profile;
+        public int Level;
+        public int Tier;
+        public int RefFrames;
+        public int BRefMode;
+        public int TfLevel;
+        public int Cabac;
+        public int Deblock;
+        public int OutputAud;
+        public int OutputPicStruct;
+        public int RepeatHeaders;
+        public int Bluray;
+        public int CuMin;
+        public int CuMax;
+        public int PartSizeMin;
+        public int PartSizeMax;
+        public int Av1TileCols;
+        public int Av1TileRows;
+        public int SarWidth;
+        public int SarHeight;
+
+        // Color / VUI / Container
+        public int ColorRange;
+        public int ColorPrimaries;
+        public int TransferChar;
+        public int ColorMatrix;
+        public int VideoFormat;
+        public int ChromaLoc;
+        public uint VideoTag;
+
+        // HDR10 metadata
+        public int HasMasteringDisplay;
+        public int MdGx;
+        public int MdGy;
+        public int MdBx;
+        public int MdBy;
+        public int MdRx;
+        public int MdRy;
+        public int MdWpx;
+        public int MdWpy;
+        public uint MdMaxLuma;
+        public uint MdMinLuma;
+        public int HasMaxCll;
+        public int MaxCll;
+        public int MaxFall;
+
+        // Audio
+        public int AudioDisable;
+        public int AudioBitrateKbps;
+
+        // TrueHDR VPP
+        public int EnableTrueHdr;
+        public int TrueHdrContrast;
+        public int TrueHdrSaturation;
+        public int TrueHdrMiddleGray;
+        public int TrueHdrMaxLuminance;
     }
 
     [UnmanagedFunctionPointer(CallingConvention.Cdecl)]
@@ -132,11 +215,24 @@ internal static class NvencNativeMethods
         int enableDebugLog,
         string outputPath);
 
+    [DllImport("NvencNative.dll", CharSet = CharSet.Unicode)]
+    public static extern IntPtr NvencMp4MuxerCreateWithOptions(
+        int width,
+        int height,
+        int fps,
+        int codec,
+        int enableDebugLog,
+        string outputPath,
+        ref NvencEncoderOptions options);
+
     [DllImport("NvencNative.dll")]
     public static extern int NvencMp4MuxerSetCodecPrivate(IntPtr handle, byte[] data, uint size);
 
     [DllImport("NvencNative.dll")]
     public static extern int NvencMp4MuxerWriteVideoPacket(IntPtr handle, byte[] data, uint size, int isKeyframe);
+
+    [DllImport("NvencNative.dll")]
+    public static extern int NvencMp4MuxerWriteVideoPacketWithPts(IntPtr handle, byte[] data, uint size, int isKeyframe, long ptsFrameIndex);
 
     [DllImport("NvencNative.dll")]
     public static extern int NvencMp4MuxerFinalize(IntPtr handle);

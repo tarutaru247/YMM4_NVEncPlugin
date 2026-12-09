@@ -225,33 +225,7 @@ internal sealed class NvencVideoFileWriter : IVideoFileWriter2, IDisposable
         if (_settings.UseCommandLine)
         {
             var commandLine = NvencCommandLineOptions.Parse(_settings.CommandLine, _settings, bitrate);
-            var options = new NvencNativeMethods.NvencEncoderOptions
-            {
-                Version = 1,
-                Size = Marshal.SizeOf<NvencNativeMethods.NvencEncoderOptions>(),
-                Codec = commandLine.Codec switch
-                {
-                    NvencCodec.H265 => 1,
-                    NvencCodec.AV1 => 2,
-                    _ => 0,
-                },
-                Preset = commandLine.Preset,
-                Tuning = commandLine.Tuning,
-                RateControl = commandLine.RateControl,
-                BitrateKbps = commandLine.BitrateKbps,
-                MaxBitrateKbps = commandLine.MaxBitrateKbps,
-                VbvBufferSizeKbps = commandLine.VbvBufferSizeKbps,
-                QpI = commandLine.QpI,
-                QpP = commandLine.QpP,
-                QpB = commandLine.QpB,
-                GopLength = commandLine.GopLength,
-                Reserved = 0,
-                LookaheadDepth = commandLine.LookaheadDepth,
-                SpatialAq = commandLine.SpatialAq,
-                TemporalAq = commandLine.TemporalAq,
-                AqStrength = commandLine.AqStrength,
-                MultiPass = commandLine.MultiPass,
-            };
+            var options = commandLine.ToNativeOptions();
             try
             {
                 createdHandle = NvencNativeMethods.NvencCreateWithOptions(

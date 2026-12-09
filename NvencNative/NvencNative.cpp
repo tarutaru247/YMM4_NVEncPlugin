@@ -4,6 +4,7 @@
 #include <windows.h>
 #include <d3d11.h>
 #include <dxgi.h>
+#include <d3dcompiler.h>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -263,6 +264,19 @@ namespace
         std::vector<NV_ENC_REGISTERED_PTR> registeredRgbs;
         size_t lastEncodedRgbSlot = 0;
         bool hasLastEncodedRgb = false;
+        bool enableTrueHdr = false;
+        int trueHdrContrast = 125;
+        int trueHdrSaturation = 100;
+        int trueHdrMiddleGray = 44;
+        int trueHdrMaxLuminance = 1000;
+        HMODULE d3dCompilerModule = nullptr;
+        ID3D11ComputeShader* trueHdrShader = nullptr;
+        ID3D11Buffer* trueHdrCBuffer = nullptr;
+        std::vector<ID3D11Texture2D*> trueHdrTextures;
+        std::vector<ID3D11UnorderedAccessView*> trueHdrUavs;
+        std::vector<NV_ENC_REGISTERED_PTR> registeredTrueHdrs;
+        size_t lastEncodedTrueHdrSlot = 0;
+        bool hasLastEncodedTrueHdr = false;
         NV_ENC_REGISTERED_PTR lastEncodedRegistered = nullptr;
         NV_ENC_BUFFER_FORMAT lastEncodedBufferFormat = NV_ENC_BUFFER_FORMAT_ARGB;
         std::mutex fileMutex;
@@ -283,6 +297,7 @@ namespace
             bool keyframe = false;
             bool isAudio = false;
             uint32_t audioDuration = 0;
+            int64_t pts = -1;
         };
         std::deque<EncodedSample> sampleQueue;
         int width = 0;
@@ -302,11 +317,22 @@ namespace
         uint64_t mdatDataOffset = 0;
         std::vector<uint32_t> sampleSizes;
         std::vector<uint64_t> sampleOffsets;
+        std::vector<int64_t> samplePts;
         std::vector<uint32_t> syncSamples;
         std::vector<uint8_t> codecPrivate;
+        uint32_t videoTag = 0;
+        int colorRange = -1;
+        int colorPrimaries = -1;
+        int transferChar = -1;
+        int colorMatrix = -1;
+        bool hasMasteringDisplay = false;
+        MASTERING_DISPLAY_INFO masteringDisplay{};
+        bool hasMaxCll = false;
+        CONTENT_LIGHT_LEVEL maxCll{};
         bool mfStarted = false;
         bool comInitialized = false;
         bool audioInitialized = false;
+        bool audioDisable = false;
         int audioSampleRate = 0;
         int audioChannels = 0;
         uint32_t audioBitrate = 192000;
@@ -353,11 +379,13 @@ namespace
     bool EncodeAudioFrame(EncoderState* state, const int16_t* pcm, uint32_t frameSamplesPerChannel);
     bool FlushAudio(EncoderState* state);
     bool EnsureRgbResource(EncoderState* state, ID3D11Texture2D* texture, size_t slot);
+    bool EnsureTrueHdrResources(EncoderState* state, size_t slot);
+    bool RunTrueHdr(EncoderState* state, ID3D11Texture2D* srcTexture, size_t slot);
     bool EnsureVideoProcessor(EncoderState* state);
     ID3D11Texture2D* ConvertToNv12(EncoderState* state, ID3D11Texture2D* texture);
     void StartWriterThread(EncoderState* state);
     void StopWriterThread(EncoderState* state);
-    bool EnqueueSample(EncoderState* state, std::vector<uint8_t>&& payload, bool keyframe, bool isAudio, uint32_t audioDuration);
+    bool EnqueueSample(EncoderState* state, std::vector<uint8_t>&& payload, bool keyframe, bool isAudio, uint32_t audioDuration, int64_t pts = -1);
 
     void SetError(EncoderState* state, const std::wstring& message)
     {
@@ -497,10 +525,57 @@ namespace
         return file.Write(value, 4);
     }
 
-    bool WriteFtyp(FileWriter& file, int codec)
+    void ApplyMuxerOptions(EncoderState* state, const NvencEncoderOptions* options)
     {
+        if (!state || !options)
+        {
+            return;
+        }
+        state->videoTag = options->videoTag;
+        state->colorRange = options->colorRange;
+        state->colorPrimaries = options->colorPrimaries;
+        state->transferChar = options->transferChar;
+        state->colorMatrix = options->colorMatrix;
+        state->hasMasteringDisplay = options->hasMasteringDisplay != 0;
+        if (state->hasMasteringDisplay)
+        {
+            state->masteringDisplay.g.x = static_cast<uint16_t>(options->mdGx);
+            state->masteringDisplay.g.y = static_cast<uint16_t>(options->mdGy);
+            state->masteringDisplay.b.x = static_cast<uint16_t>(options->mdBx);
+            state->masteringDisplay.b.y = static_cast<uint16_t>(options->mdBy);
+            state->masteringDisplay.r.x = static_cast<uint16_t>(options->mdRx);
+            state->masteringDisplay.r.y = static_cast<uint16_t>(options->mdRy);
+            state->masteringDisplay.whitePoint.x = static_cast<uint16_t>(options->mdWpx);
+            state->masteringDisplay.whitePoint.y = static_cast<uint16_t>(options->mdWpy);
+            state->masteringDisplay.maxLuma = options->mdMaxLuma;
+            state->masteringDisplay.minLuma = options->mdMinLuma;
+        }
+        state->hasMaxCll = options->hasMaxCll != 0;
+        if (state->hasMaxCll)
+        {
+            state->maxCll.maxContentLightLevel = static_cast<uint16_t>(options->maxCll);
+            state->maxCll.maxPicAverageLightLevel = static_cast<uint16_t>(options->maxFall);
+        }
+        state->audioDisable = options->audioDisable != 0;
+        if (options->audioBitrateKbps > 0)
+        {
+            state->audioBitrate = static_cast<uint32_t>(options->audioBitrateKbps) * 1000u;
+        }
+    }
+
+    bool WriteFtyp(FileWriter& file, int codec, uint32_t videoTag = 0)
+    {
+        char tagBuf[5]{};
         const char* brand = "avc1";
-        if (codec == kCodecHevc)
+        if (videoTag != 0)
+        {
+            tagBuf[0] = static_cast<char>((videoTag >> 24) & 0xFF);
+            tagBuf[1] = static_cast<char>((videoTag >> 16) & 0xFF);
+            tagBuf[2] = static_cast<char>((videoTag >> 8) & 0xFF);
+            tagBuf[3] = static_cast<char>(videoTag & 0xFF);
+            brand = tagBuf;
+        }
+        else if (codec == kCodecHevc)
         {
             brand = "hvc1";
         }
@@ -542,7 +617,7 @@ namespace
             state->codecPrivate = codecPrivate;
         }
 
-        if (!WriteFtyp(state->file, codec))
+        if (!WriteFtyp(state->file, codec, state->videoTag))
         {
             SetError(state, L"Failed to write ftyp.");
             return false;
@@ -656,24 +731,53 @@ namespace
             return false;
         }
 
-        IMFMediaType* outType = nullptr;
-        hr = MFCreateMediaType(&outType);
+        auto trySetAudioOutput = [&](uint32_t bitrateBps) -> HRESULT
+        {
+            IMFMediaType* outType = nullptr;
+            HRESULT localHr = MFCreateMediaType(&outType);
+            if (FAILED(localHr))
+            {
+                return localHr;
+            }
+            outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+            outType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+            outType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate);
+            outType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels);
+            outType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+            outType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bitrateBps / 8);
+            outType->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+            outType->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
+
+            localHr = state->aacEncoder->SetOutputType(0, outType, 0);
+            outType->Release();
+            return localHr;
+        };
+
+        hr = trySetAudioOutput(state->audioBitrate);
         if (FAILED(hr))
         {
-            SetError(state, L"MFCreateMediaType failed.");
-            return false;
+            // Windows Media Foundation AAC encoder typically supports 96/128/160/192 kbps.
+            static constexpr uint32_t kFallbackBitrates[] = { 192000u, 160000u, 128000u, 96000u };
+            for (uint32_t candidate : kFallbackBitrates)
+            {
+                if (candidate == state->audioBitrate)
+                {
+                    continue;
+                }
+                if (candidate > state->audioBitrate && state->audioBitrate >= 96000u)
+                {
+                    continue;
+                }
+                hr = trySetAudioOutput(candidate);
+                if (SUCCEEDED(hr))
+                {
+                    LogLine(state, L"AAC bitrate fallback: requested=" + std::to_wstring(state->audioBitrate)
+                        + L" -> actual=" + std::to_wstring(candidate));
+                    state->audioBitrate = candidate;
+                    break;
+                }
+            }
         }
-        outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
-        outType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
-        outType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, sampleRate);
-        outType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, channels);
-        outType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
-        outType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, state->audioBitrate / 8);
-        outType->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
-        outType->SetUINT32(MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29);
-
-        hr = state->aacEncoder->SetOutputType(0, outType, 0);
-        outType->Release();
         if (FAILED(hr))
         {
             SetError(state, L"AAC SetOutputType failed.");
@@ -1313,6 +1417,7 @@ namespace
         moov.WriteU32(1);
         const char* sampleType = "avc1";
         const char* codecBox = "avcC";
+        char customTagBuf[5]{};
         if (IsHevc(state))
         {
             sampleType = "hvc1";
@@ -1322,6 +1427,14 @@ namespace
         {
             sampleType = "av01";
             codecBox = "av1C";
+        }
+        if (state->videoTag != 0)
+        {
+            customTagBuf[0] = static_cast<char>((state->videoTag >> 24) & 0xFF);
+            customTagBuf[1] = static_cast<char>((state->videoTag >> 16) & 0xFF);
+            customTagBuf[2] = static_cast<char>((state->videoTag >> 8) & 0xFF);
+            customTagBuf[3] = static_cast<char>(state->videoTag & 0xFF);
+            sampleType = customTagBuf;
         }
         size_t sampleEntryStart = moov.BeginBox(sampleType);
         for (int i = 0; i < 6; ++i) moov.WriteU8(0);
@@ -1346,6 +1459,41 @@ namespace
         moov.WriteBytes(state->codecPrivate);
         moov.EndBox(codecBoxStart);
 
+        if (state->colorPrimaries >= 0 || state->transferChar >= 0 || state->colorMatrix >= 0 || state->colorRange >= 0)
+        {
+            size_t colrStart = moov.BeginBox("colr");
+            moov.WriteString4("nclx");
+            moov.WriteU16(static_cast<uint16_t>(state->colorPrimaries >= 0 ? state->colorPrimaries : 2));
+            moov.WriteU16(static_cast<uint16_t>(state->transferChar >= 0 ? state->transferChar : 2));
+            moov.WriteU16(static_cast<uint16_t>(state->colorMatrix >= 0 ? state->colorMatrix : 2));
+            moov.WriteU8(state->colorRange == 1 ? 0x80 : 0x00);
+            moov.EndBox(colrStart);
+        }
+
+        if (state->hasMasteringDisplay)
+        {
+            size_t mdcvStart = moov.BeginBox("mdcv");
+            moov.WriteU16(state->masteringDisplay.g.x);
+            moov.WriteU16(state->masteringDisplay.g.y);
+            moov.WriteU16(state->masteringDisplay.b.x);
+            moov.WriteU16(state->masteringDisplay.b.y);
+            moov.WriteU16(state->masteringDisplay.r.x);
+            moov.WriteU16(state->masteringDisplay.r.y);
+            moov.WriteU16(state->masteringDisplay.whitePoint.x);
+            moov.WriteU16(state->masteringDisplay.whitePoint.y);
+            moov.WriteU32(state->masteringDisplay.maxLuma);
+            moov.WriteU32(state->masteringDisplay.minLuma);
+            moov.EndBox(mdcvStart);
+        }
+
+        if (state->hasMaxCll)
+        {
+            size_t clliStart = moov.BeginBox("clli");
+            moov.WriteU16(state->maxCll.maxContentLightLevel);
+            moov.WriteU16(state->maxCll.maxPicAverageLightLevel);
+            moov.EndBox(clliStart);
+        }
+
         moov.EndBox(sampleEntryStart);
         moov.EndBox(stsdStart);
 
@@ -1355,6 +1503,55 @@ namespace
         moov.WriteU32(sampleCount);
         moov.WriteU32(frameDuration);
         moov.EndBox(sttsStart);
+
+        if (state->samplePts.size() == sampleCount && sampleCount > 0)
+        {
+            bool hasNonZeroOffset = false;
+            int64_t basePts = state->samplePts[0];
+            for (uint32_t i = 0; i < sampleCount; ++i)
+            {
+                if (state->samplePts[i] < basePts)
+                {
+                    basePts = state->samplePts[i];
+                }
+            }
+            std::vector<int32_t> offsets(sampleCount, 0);
+            for (uint32_t i = 0; i < sampleCount; ++i)
+            {
+                int64_t deltaFrames = (state->samplePts[i] - basePts) - static_cast<int64_t>(i);
+                int32_t offset = static_cast<int32_t>(deltaFrames * static_cast<int64_t>(frameDuration));
+                offsets[i] = offset;
+                if (offset != 0)
+                {
+                    hasNonZeroOffset = true;
+                }
+            }
+            if (hasNonZeroOffset)
+            {
+                struct CttsEntry { uint32_t count; int32_t offset; };
+                std::vector<CttsEntry> cttsEntries;
+                for (int32_t off : offsets)
+                {
+                    if (!cttsEntries.empty() && cttsEntries.back().offset == off)
+                    {
+                        cttsEntries.back().count++;
+                    }
+                    else
+                    {
+                        cttsEntries.push_back({ 1, off });
+                    }
+                }
+                size_t cttsStart = moov.BeginBox("ctts");
+                moov.WriteU32(0x01000000); // version=1 (signed offsets)
+                moov.WriteU32(static_cast<uint32_t>(cttsEntries.size()));
+                for (const auto& entry : cttsEntries)
+                {
+                    moov.WriteU32(entry.count);
+                    moov.WriteU32(static_cast<uint32_t>(entry.offset));
+                }
+                moov.EndBox(cttsStart);
+            }
+        }
 
         size_t stscStart = moov.BeginBox("stsc");
         moov.WriteU32(0);
@@ -1567,26 +1764,175 @@ namespace
         return avcc;
     }
 
+    struct HevcSpsInfo
+    {
+        uint8_t profileSpaceTierIdc = 1; // Main
+        uint8_t profileCompatibility[4]{};
+        uint8_t constraintIndicator[6]{};
+        uint8_t levelIdc = 120; // 4.0
+        uint8_t chromaFormat = 1; // 4:2:0
+        uint8_t bitDepthLumaMinus8 = 0;
+        uint8_t bitDepthChromaMinus8 = 0;
+        uint8_t maxSubLayersMinus1 = 0;
+        uint8_t temporalIdNested = 0;
+    };
+
+    bool ParseHevcSps(const std::vector<uint8_t>& sps, HevcSpsInfo& info)
+    {
+        if (sps.size() < 16)
+        {
+            return false;
+        }
+        // Strip emulation prevention bytes after 2-byte HEVC NAL header.
+        std::vector<uint8_t> rbsp;
+        rbsp.reserve(sps.size());
+        for (size_t i = 2; i < sps.size(); ++i)
+        {
+            if (i + 2 < sps.size() && sps[i] == 0x00 && sps[i + 1] == 0x00 && sps[i + 2] == 0x03)
+            {
+                rbsp.push_back(0x00);
+                rbsp.push_back(0x00);
+                i += 2;
+            }
+            else
+            {
+                rbsp.push_back(sps[i]);
+            }
+        }
+        if (rbsp.size() < 13)
+        {
+            return false;
+        }
+
+        size_t bitPos = 0;
+        const size_t totalBits = rbsp.size() * 8;
+        auto readBits = [&](uint32_t n, uint32_t& out) -> bool
+        {
+            if (n > 32 || bitPos + n > totalBits)
+            {
+                return false;
+            }
+            uint32_t v = 0;
+            for (uint32_t k = 0; k < n; ++k)
+            {
+                uint8_t b = (rbsp[bitPos >> 3] >> (7 - (bitPos & 7))) & 1u;
+                v = (v << 1) | b;
+                ++bitPos;
+            }
+            out = v;
+            return true;
+        };
+        auto readUe = [&](uint32_t& out) -> bool
+        {
+            uint32_t zeros = 0;
+            uint32_t bit = 0;
+            while (true)
+            {
+                if (!readBits(1, bit)) return false;
+                if (bit != 0) break;
+                ++zeros;
+                if (zeros > 31) return false;
+            }
+            uint32_t suffix = 0;
+            if (zeros > 0 && !readBits(zeros, suffix)) return false;
+            out = ((1u << zeros) - 1u) + suffix;
+            return true;
+        };
+
+        uint32_t vpsId = 0, maxSubLayersMinus1 = 0, temporalIdNested = 0;
+        if (!readBits(4, vpsId) || !readBits(3, maxSubLayersMinus1) || !readBits(1, temporalIdNested))
+        {
+            return false;
+        }
+        info.maxSubLayersMinus1 = static_cast<uint8_t>(maxSubLayersMinus1 & 0x07);
+        info.temporalIdNested = static_cast<uint8_t>(temporalIdNested & 0x01);
+
+        // profile_tier_level starts at byte 1 of rbsp.
+        info.profileSpaceTierIdc = rbsp[1];
+        memcpy(info.profileCompatibility, &rbsp[2], 4);
+        memcpy(info.constraintIndicator, &rbsp[6], 6);
+        info.levelIdc = rbsp[12];
+        bitPos = 13 * 8;
+
+        if (maxSubLayersMinus1 > 0)
+        {
+            uint8_t subProf[8]{};
+            uint8_t subLvl[8]{};
+            for (uint32_t i = 0; i < maxSubLayersMinus1; ++i)
+            {
+                uint32_t p = 0, l = 0;
+                if (!readBits(1, p) || !readBits(1, l)) return true;
+                subProf[i] = static_cast<uint8_t>(p);
+                subLvl[i] = static_cast<uint8_t>(l);
+            }
+            for (uint32_t i = maxSubLayersMinus1; i < 8; ++i)
+            {
+                uint32_t dummy = 0;
+                if (!readBits(2, dummy)) return true;
+            }
+            for (uint32_t i = 0; i < maxSubLayersMinus1; ++i)
+            {
+                uint32_t dummy = 0;
+                if (subProf[i])
+                {
+                    for (int k = 0; k < 11; ++k)
+                    {
+                        if (!readBits(8, dummy)) return true;
+                    }
+                }
+                if (subLvl[i])
+                {
+                    if (!readBits(8, dummy)) return true;
+                }
+            }
+        }
+
+        uint32_t spsId = 0, chromaFormat = 1, w = 0, h = 0, confWin = 0;
+        if (!readUe(spsId) || !readUe(chromaFormat)) return true;
+        info.chromaFormat = static_cast<uint8_t>(chromaFormat & 0x03);
+        if (chromaFormat == 3)
+        {
+            uint32_t sep = 0;
+            if (!readBits(1, sep)) return true;
+        }
+        if (!readUe(w) || !readUe(h) || !readBits(1, confWin)) return true;
+        if (confWin)
+        {
+            uint32_t dummy = 0;
+            if (!readUe(dummy) || !readUe(dummy) || !readUe(dummy) || !readUe(dummy)) return true;
+        }
+        uint32_t bdLuma = 0, bdChroma = 0;
+        if (readUe(bdLuma) && readUe(bdChroma))
+        {
+            info.bitDepthLumaMinus8 = static_cast<uint8_t>(bdLuma & 0x07);
+            info.bitDepthChromaMinus8 = static_cast<uint8_t>(bdChroma & 0x07);
+        }
+        return true;
+    }
+
     std::vector<uint8_t> BuildHvcC(const std::vector<uint8_t>& vps, const std::vector<uint8_t>& sps, const std::vector<uint8_t>& pps)
     {
-        // Minimal hvcC. Many fields are set to defaults; VPS/SPS/PPS are included.
+        HevcSpsInfo info{};
+        ParseHevcSps(sps, info);
+
         std::vector<uint8_t> hvcc;
         hvcc.reserve(64 + vps.size() + sps.size() + pps.size());
 
         hvcc.push_back(1); // configurationVersion
-        hvcc.push_back(1); // general_profile_space(0), tier(0), profile_idc(1=Main)
-        hvcc.insert(hvcc.end(), 4, 0); // general_profile_compatibility_flags
-        hvcc.insert(hvcc.end(), 6, 0); // general_constraint_indicator_flags
-        hvcc.push_back(120); // general_level_idc (4.0)
+        hvcc.push_back(info.profileSpaceTierIdc);
+        hvcc.insert(hvcc.end(), info.profileCompatibility, info.profileCompatibility + 4);
+        hvcc.insert(hvcc.end(), info.constraintIndicator, info.constraintIndicator + 6);
+        hvcc.push_back(info.levelIdc);
         hvcc.push_back(0xF0); // min_spatial_segmentation_idc (upper 4 bits set)
         hvcc.push_back(0);
-        hvcc.push_back(0xFC); // parallelismType (reserved)
-        hvcc.push_back(0xFC); // chromaFormat (reserved)
-        hvcc.push_back(0xF8); // bitDepthLumaMinus8 (reserved)
-        hvcc.push_back(0xF8); // bitDepthChromaMinus8 (reserved)
+        hvcc.push_back(0xFC); // parallelismType
+        hvcc.push_back(static_cast<uint8_t>(0xFC | (info.chromaFormat & 0x03)));
+        hvcc.push_back(static_cast<uint8_t>(0xF8 | (info.bitDepthLumaMinus8 & 0x07)));
+        hvcc.push_back(static_cast<uint8_t>(0xF8 | (info.bitDepthChromaMinus8 & 0x07)));
         hvcc.push_back(0); // avgFrameRate
         hvcc.push_back(0);
-        hvcc.push_back(0x03); // constantFrameRate=0, numTemporalLayers=0, temporalIdNested=0, lengthSizeMinusOne=3
+        uint8_t numTemporalLayers = static_cast<uint8_t>((info.maxSubLayersMinus1 + 1) & 0x07);
+        hvcc.push_back(static_cast<uint8_t>((numTemporalLayers << 3) | ((info.temporalIdNested & 0x01) << 2) | 0x03));
 
         uint8_t numArrays = 0;
         if (!vps.empty()) numArrays++;
@@ -2259,7 +2605,7 @@ namespace
             {
                 return false;
             }
-            return EnqueueSample(state, std::move(buffer), isKeyframe, false, 0);
+            return EnqueueSample(state, std::move(buffer), isKeyframe, false, 0, static_cast<int64_t>(outputTimeStamp));
         }
 
         auto units = ParseAnnexB(buffer.data(), buffer.size(), hevc);
@@ -2363,7 +2709,7 @@ namespace
         {
             return false;
         }
-        return EnqueueSample(state, std::move(sampleData), isKeyframe, false, 0);
+        return EnqueueSample(state, std::move(sampleData), isKeyframe, false, 0, static_cast<int64_t>(outputTimeStamp));
     }
 
     bool ConsumeAsyncBitstream(EncoderState* state, size_t index)
@@ -2662,9 +3008,24 @@ namespace
             state->device->AddRef();
         }
 
+        if (advancedOptions)
+        {
+            ApplyMuxerOptions(state, advancedOptions);
+            state->enableTrueHdr = advancedOptions->enableTrueHdr != 0;
+            if (state->enableTrueHdr)
+            {
+                state->trueHdrContrast = ClampInt(advancedOptions->trueHdrContrast > 0 ? advancedOptions->trueHdrContrast : 125, 0, 200);
+                state->trueHdrSaturation = ClampInt(advancedOptions->trueHdrSaturation > 0 ? advancedOptions->trueHdrSaturation : 100, 0, 200);
+                state->trueHdrMiddleGray = ClampInt(advancedOptions->trueHdrMiddleGray > 0 ? advancedOptions->trueHdrMiddleGray : 44, 10, 100);
+                state->trueHdrMaxLuminance = ClampInt(advancedOptions->trueHdrMaxLuminance > 0 ? advancedOptions->trueHdrMaxLuminance : 1000, 400, 2000);
+                // TrueHDR outputs 10-bit R10G10B10A2_UNORM (ABGR10).
+                state->bufferFormat = NV_ENC_BUFFER_FORMAT_ABGR10;
+            }
+        }
+
         const bool hevcAsyncOptIn = (codec == kCodecHevc && hevcAsync != 0);
 
-        if (state->fastPreset != 0)
+        if (state->fastPreset != 0 && !state->enableTrueHdr)
         {
             if (EnsureVideoProcessor(state))
             {
@@ -2746,6 +3107,10 @@ namespace
                 return false;
             }
             tuningInfo = static_cast<NV_ENC_TUNING_INFO>(advancedOptions->tuning);
+            if (advancedOptions->lossless != 0)
+            {
+                tuningInfo = NV_ENC_TUNING_INFO_LOSSLESS;
+            }
         }
 
         NV_ENC_PRESET_CONFIG presetConfig{};
@@ -2768,15 +3133,26 @@ namespace
         state->initParams.maxEncodeHeight = height;
         state->initParams.darWidth = width;
         state->initParams.darHeight = height;
+        if (advancedOptions && advancedOptions->sarWidth > 0 && advancedOptions->sarHeight > 0)
+        {
+            uint64_t darW = static_cast<uint64_t>(width) * static_cast<uint64_t>(advancedOptions->sarWidth);
+            uint64_t darH = static_cast<uint64_t>(height) * static_cast<uint64_t>(advancedOptions->sarHeight);
+            uint64_t a = darW, b = darH;
+            while (b != 0) { uint64_t t = a % b; a = b; b = t; }
+            if (a > 0) { darW /= a; darH /= a; }
+            state->initParams.darWidth = static_cast<uint32_t>(darW);
+            state->initParams.darHeight = static_cast<uint32_t>(darH);
+        }
         state->initParams.frameRateNum = fps;
         state->initParams.frameRateDen = 1;
         state->initParams.enablePTD = 1;
         state->initParams.reportSliceOffsets = 0;
         state->initParams.enableSubFrameWrite = 0;
         const bool allowAsync = (codec == kCodecH264) || (codec == kCodecAv1) || (codec == kCodecHevc && hevcAsyncOptIn);
-        if (!allowAsync && advancedOptions && advancedOptions->lookaheadDepth > 0)
+        const bool isLossless = advancedOptions && (advancedOptions->lossless != 0 || tuningInfo == NV_ENC_TUNING_INFO_LOSSLESS);
+        if (!allowAsync && advancedOptions && !isLossless && (advancedOptions->lookaheadDepth > 0 || advancedOptions->bFrames > 0))
         {
-            SetError(state, L"Sync mode (H.265 stability) does not support --lookahead. Enable H.265 async mode.");
+            SetError(state, L"Sync mode (H.265 stability) does not support --lookahead or --bframes. Enable H.265 async mode.");
             return false;
         }
         state->initParams.enableEncodeAsync = allowAsync ? 1 : 0;
@@ -2784,33 +3160,109 @@ namespace
 
         if (advancedOptions)
         {
-            state->config.rcParams.rateControlMode = static_cast<NV_ENC_PARAMS_RC_MODE>(advancedOptions->rateControl);
-            state->config.rcParams.averageBitRate = static_cast<uint32_t>(advancedOptions->bitrateKbps) * 1000;
-            state->config.rcParams.maxBitRate = static_cast<uint32_t>(advancedOptions->maxBitrateKbps) * 1000;
-            state->config.rcParams.vbvBufferSize = static_cast<uint32_t>(advancedOptions->vbvBufferSizeKbps) * 1000;
-            state->config.rcParams.constQP.qpIntra = static_cast<uint32_t>(advancedOptions->qpI);
-            state->config.rcParams.constQP.qpInterP = static_cast<uint32_t>(advancedOptions->qpP);
-            state->config.rcParams.constQP.qpInterB = static_cast<uint32_t>(advancedOptions->qpB);
-            state->config.rcParams.multiPass = static_cast<NV_ENC_MULTI_PASS>(advancedOptions->multiPass);
+            if (isLossless)
+            {
+                state->config.rcParams.rateControlMode = NV_ENC_PARAMS_RC_CONSTQP;
+                state->config.rcParams.constQP.qpIntra = 0;
+                state->config.rcParams.constQP.qpInterP = 0;
+                state->config.rcParams.constQP.qpInterB = 0;
+                state->config.rcParams.multiPass = NV_ENC_MULTI_PASS_DISABLED;
+                state->config.rcParams.enableLookahead = 0;
+                state->config.rcParams.lookaheadDepth = 0;
+                state->config.rcParams.enableAQ = 0;
+                state->config.rcParams.enableTemporalAQ = 0;
+                state->config.frameIntervalP = 1;
+            }
+            else
+            {
+                state->config.rcParams.rateControlMode = static_cast<NV_ENC_PARAMS_RC_MODE>(advancedOptions->rateControl);
+                state->config.rcParams.averageBitRate = static_cast<uint32_t>(advancedOptions->bitrateKbps) * 1000;
+                state->config.rcParams.maxBitRate = static_cast<uint32_t>(advancedOptions->maxBitrateKbps) * 1000;
+                state->config.rcParams.vbvBufferSize = static_cast<uint32_t>(advancedOptions->vbvBufferSizeKbps) * 1000;
+                if (advancedOptions->vbvInitialDelayKbps > 0)
+                {
+                    state->config.rcParams.vbvInitialDelay = static_cast<uint32_t>(advancedOptions->vbvInitialDelayKbps) * 1000;
+                }
+                state->config.rcParams.constQP.qpIntra = static_cast<uint32_t>(advancedOptions->qpI);
+                state->config.rcParams.constQP.qpInterP = static_cast<uint32_t>(advancedOptions->qpP);
+                state->config.rcParams.constQP.qpInterB = static_cast<uint32_t>(advancedOptions->qpB);
+                if (advancedOptions->targetQualityX256 >= 0)
+                {
+                    state->config.rcParams.targetQuality = static_cast<uint8_t>(advancedOptions->targetQualityX256 >> 8);
+                    state->config.rcParams.targetQualityLSB = static_cast<uint8_t>(advancedOptions->targetQualityX256 & 0xFF);
+                }
+                if (advancedOptions->enableMinQp != 0)
+                {
+                    state->config.rcParams.enableMinQP = 1;
+                    state->config.rcParams.minQP.qpIntra = static_cast<uint32_t>(advancedOptions->minQpI);
+                    state->config.rcParams.minQP.qpInterP = static_cast<uint32_t>(advancedOptions->minQpP);
+                    state->config.rcParams.minQP.qpInterB = static_cast<uint32_t>(advancedOptions->minQpB);
+                }
+                if (advancedOptions->enableMaxQp != 0)
+                {
+                    state->config.rcParams.enableMaxQP = 1;
+                    state->config.rcParams.maxQP.qpIntra = static_cast<uint32_t>(advancedOptions->maxQpI);
+                    state->config.rcParams.maxQP.qpInterP = static_cast<uint32_t>(advancedOptions->maxQpP);
+                    state->config.rcParams.maxQP.qpInterB = static_cast<uint32_t>(advancedOptions->maxQpB);
+                }
+                if (advancedOptions->enableInitQp != 0)
+                {
+                    state->config.rcParams.enableInitialRCQP = 1;
+                    state->config.rcParams.initialRCQP.qpIntra = static_cast<uint32_t>(advancedOptions->initQpI);
+                    state->config.rcParams.initialRCQP.qpInterP = static_cast<uint32_t>(advancedOptions->initQpP);
+                    state->config.rcParams.initialRCQP.qpInterB = static_cast<uint32_t>(advancedOptions->initQpB);
+                }
+                state->config.rcParams.multiPass = static_cast<NV_ENC_MULTI_PASS>(advancedOptions->multiPass);
+                int bFrames = ClampInt(advancedOptions->bFrames, 0, 7);
+                state->config.frameIntervalP = static_cast<int32_t>(bFrames + 1);
+                int maxLookahead = std::max(0, 31 - bFrames);
+                int clampedLookahead = ClampInt(advancedOptions->lookaheadDepth, 0, maxLookahead);
+                state->config.rcParams.enableLookahead = clampedLookahead > 0 ? 1 : 0;
+                state->config.rcParams.lookaheadDepth = static_cast<uint16_t>(clampedLookahead);
+                if (advancedOptions->lookaheadLevel >= 0)
+                {
+                    state->config.rcParams.lookaheadLevel = static_cast<NV_ENC_LOOKAHEAD_LEVEL>(advancedOptions->lookaheadLevel);
+                }
+                if (advancedOptions->spatialAq >= 0)
+                {
+                    state->config.rcParams.enableAQ = advancedOptions->spatialAq != 0 ? 1 : 0;
+                }
+                if (advancedOptions->temporalAq >= 0)
+                {
+                    state->config.rcParams.enableTemporalAQ = advancedOptions->temporalAq != 0 ? 1 : 0;
+                }
+                if (advancedOptions->aqStrength >= 0)
+                {
+                    state->config.rcParams.aqStrength = static_cast<uint32_t>(advancedOptions->aqStrength);
+                }
+                if (advancedOptions->strictGop >= 0)
+                {
+                    state->config.rcParams.strictGOPTarget = advancedOptions->strictGop != 0 ? 1 : 0;
+                }
+                if (advancedOptions->nonRefP >= 0)
+                {
+                    state->config.rcParams.enableNonRefP = advancedOptions->nonRefP != 0 ? 1 : 0;
+                }
+                if (advancedOptions->weightedPred >= 0 && bFrames == 0)
+                {
+                    state->initParams.enableWeightedPrediction = advancedOptions->weightedPred != 0 ? 1 : 0;
+                }
+            }
+
             state->config.gopLength = advancedOptions->gopLength > 0
                 ? static_cast<uint32_t>(advancedOptions->gopLength)
                 : static_cast<uint32_t>(state->fps * 2);
-            // The built-in MP4 muxer currently writes decoding and presentation order identically.
-            // Keep IP-only output until composition-time offsets are supported.
-            state->config.frameIntervalP = 1;
-            state->config.rcParams.enableLookahead = advancedOptions->lookaheadDepth > 0 ? 1 : 0;
-            state->config.rcParams.lookaheadDepth = static_cast<uint16_t>(advancedOptions->lookaheadDepth);
-            if (advancedOptions->spatialAq >= 0)
+            if (advancedOptions->mvPrecision >= 0)
             {
-                state->config.rcParams.enableAQ = advancedOptions->spatialAq != 0 ? 1 : 0;
+                state->config.mvPrecision = static_cast<NV_ENC_MV_PRECISION>(advancedOptions->mvPrecision);
             }
-            if (advancedOptions->temporalAq >= 0)
+            if (advancedOptions->cbQpOffset > -1000)
             {
-                state->config.rcParams.enableTemporalAQ = advancedOptions->temporalAq != 0 ? 1 : 0;
+                state->config.rcParams.cbQPIndexOffset = static_cast<int8_t>(ClampInt(advancedOptions->cbQpOffset, -12, 12));
             }
-            if (advancedOptions->aqStrength >= 0)
+            if (advancedOptions->crQpOffset > -1000)
             {
-                state->config.rcParams.aqStrength = static_cast<uint32_t>(advancedOptions->aqStrength);
+                state->config.rcParams.crQPIndexOffset = static_cast<int8_t>(ClampInt(advancedOptions->crQpOffset, -12, 12));
             }
         }
         else
@@ -2840,31 +3292,188 @@ namespace
 
         if (codec == kCodecHevc)
         {
-            state->config.encodeCodecConfig.hevcConfig.repeatSPSPPS = 1;
-            state->config.encodeCodecConfig.hevcConfig.idrPeriod = state->config.gopLength;
+            auto& hevc = state->config.encodeCodecConfig.hevcConfig;
+            hevc.repeatSPSPPS = 1;
+            hevc.idrPeriod = state->config.gopLength;
+            if (advancedOptions)
+            {
+                const bool use10Bit = (advancedOptions->outputDepth == 10) || state->enableTrueHdr || (advancedOptions->profile == 2);
+                const bool use444 = (advancedOptions->outputCsp == 1) || (advancedOptions->profile == 3);
+                hevc.chromaFormatIDC = use444 ? 3 : 1;
+                hevc.outputBitDepth = use10Bit ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+                hevc.inputBitDepth = state->enableTrueHdr ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+                if (use444)
+                {
+                    state->config.profileGUID = NV_ENC_HEVC_PROFILE_FREXT_GUID;
+                }
+                else if (use10Bit)
+                {
+                    state->config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN10_GUID;
+                }
+                else if (advancedOptions->profile == 1)
+                {
+                    state->config.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
+                }
+                if (advancedOptions->level >= 0) hevc.level = static_cast<uint32_t>(advancedOptions->level);
+                if (advancedOptions->tier >= 0) hevc.tier = static_cast<uint32_t>(advancedOptions->tier);
+                if (advancedOptions->refFrames >= 0) hevc.maxNumRefFramesInDPB = static_cast<uint32_t>(advancedOptions->refFrames);
+                if (advancedOptions->bRefMode >= 0 && !isLossless) hevc.useBFramesAsRef = static_cast<NV_ENC_BFRAME_REF_MODE>(advancedOptions->bRefMode);
+                if (advancedOptions->tfLevel >= 0 && !isLossless && state->config.frameIntervalP >= 5) hevc.tfLevel = static_cast<NV_ENC_TEMPORAL_FILTER_LEVEL>(advancedOptions->tfLevel);
+                if (advancedOptions->deblock >= 0) hevc.disableDeblockingFilterIDC = (advancedOptions->deblock == 0) ? 1 : 0;
+                if (advancedOptions->outputAud >= 0) hevc.outputAUD = advancedOptions->outputAud != 0 ? 1 : 0;
+                if (advancedOptions->outputPicStruct >= 0) hevc.outputPictureTimingSEI = advancedOptions->outputPicStruct != 0 ? 1 : 0;
+                if (advancedOptions->repeatHeaders >= 0) hevc.repeatSPSPPS = advancedOptions->repeatHeaders != 0 ? 1 : 0;
+                if (advancedOptions->cuMin >= 0) hevc.minCUSize = static_cast<NV_ENC_HEVC_CUSIZE>(advancedOptions->cuMin);
+                if (advancedOptions->cuMax >= 0) hevc.maxCUSize = static_cast<NV_ENC_HEVC_CUSIZE>(advancedOptions->cuMax);
+
+                auto& vui = hevc.hevcVUIParameters;
+                if (advancedOptions->colorRange >= 0 || advancedOptions->videoFormat >= 0
+                    || advancedOptions->colorPrimaries >= 0 || advancedOptions->transferChar >= 0 || advancedOptions->colorMatrix >= 0)
+                {
+                    vui.videoSignalTypePresentFlag = 1;
+                    vui.videoFormat = static_cast<NV_ENC_VUI_VIDEO_FORMAT>(advancedOptions->videoFormat >= 0 ? advancedOptions->videoFormat : 5);
+                    vui.videoFullRangeFlag = (advancedOptions->colorRange == 1) ? 1 : 0;
+                    if (advancedOptions->colorPrimaries >= 0 || advancedOptions->transferChar >= 0 || advancedOptions->colorMatrix >= 0)
+                    {
+                        vui.colourDescriptionPresentFlag = 1;
+                        vui.colourPrimaries = static_cast<NV_ENC_VUI_COLOR_PRIMARIES>(advancedOptions->colorPrimaries >= 0 ? advancedOptions->colorPrimaries : 2);
+                        vui.transferCharacteristics = static_cast<NV_ENC_VUI_TRANSFER_CHARACTERISTIC>(advancedOptions->transferChar >= 0 ? advancedOptions->transferChar : 2);
+                        vui.colourMatrix = static_cast<NV_ENC_VUI_MATRIX_COEFFS>(advancedOptions->colorMatrix >= 0 ? advancedOptions->colorMatrix : 2);
+                    }
+                }
+                if (advancedOptions->chromaLoc >= 0)
+                {
+                    vui.chromaSampleLocationFlag = 1;
+                    vui.chromaSampleLocationTop = static_cast<uint32_t>(advancedOptions->chromaLoc);
+                    vui.chromaSampleLocationBot = static_cast<uint32_t>(advancedOptions->chromaLoc);
+                }
+                if (state->hasMasteringDisplay)
+                {
+                    hevc.outputMasteringDisplay = 1;
+                }
+                if (state->hasMaxCll)
+                {
+                    hevc.outputMaxCll = 1;
+                }
+            }
         }
         else if (codec == kCodecAv1)
         {
-            state->config.encodeCodecConfig.av1Config.repeatSeqHdr = 1;
-            state->config.encodeCodecConfig.av1Config.outputAnnexBFormat = 0;
-            state->config.encodeCodecConfig.av1Config.idrPeriod = state->config.gopLength;
-            if (state->config.encodeCodecConfig.av1Config.chromaFormatIDC == 0)
+            auto& av1 = state->config.encodeCodecConfig.av1Config;
+            av1.repeatSeqHdr = 1;
+            av1.outputAnnexBFormat = 0;
+            av1.idrPeriod = state->config.gopLength;
+            if (av1.chromaFormatIDC == 0)
             {
-                state->config.encodeCodecConfig.av1Config.chromaFormatIDC = 1;
+                av1.chromaFormatIDC = 1;
             }
-            if (state->config.encodeCodecConfig.av1Config.outputBitDepth == 0)
+            if (av1.outputBitDepth == 0)
             {
-                state->config.encodeCodecConfig.av1Config.outputBitDepth = NV_ENC_BIT_DEPTH_8;
+                av1.outputBitDepth = NV_ENC_BIT_DEPTH_8;
             }
-            if (state->config.encodeCodecConfig.av1Config.inputBitDepth == 0)
+            if (av1.inputBitDepth == 0)
             {
-                state->config.encodeCodecConfig.av1Config.inputBitDepth = NV_ENC_BIT_DEPTH_8;
+                av1.inputBitDepth = NV_ENC_BIT_DEPTH_8;
+            }
+            if (advancedOptions)
+            {
+                const bool use10Bit = (advancedOptions->outputDepth == 10) || state->enableTrueHdr;
+                av1.outputBitDepth = use10Bit ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+                av1.inputBitDepth = state->enableTrueHdr ? NV_ENC_BIT_DEPTH_10 : NV_ENC_BIT_DEPTH_8;
+                if (advancedOptions->profile == 1) state->config.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
+                if (advancedOptions->level >= 0) av1.level = static_cast<uint32_t>(advancedOptions->level);
+                if (advancedOptions->tier >= 0) av1.tier = static_cast<uint32_t>(advancedOptions->tier);
+                if (advancedOptions->refFrames >= 0) av1.maxNumRefFramesInDPB = static_cast<uint32_t>(advancedOptions->refFrames);
+                if (advancedOptions->bRefMode >= 0 && !isLossless) av1.useBFramesAsRef = static_cast<NV_ENC_BFRAME_REF_MODE>(advancedOptions->bRefMode);
+                if (advancedOptions->tfLevel >= 0 && !isLossless && state->config.frameIntervalP >= 5) av1.tfLevel = static_cast<NV_ENC_TEMPORAL_FILTER_LEVEL>(advancedOptions->tfLevel);
+                if (advancedOptions->repeatHeaders >= 0) av1.repeatSeqHdr = advancedOptions->repeatHeaders != 0 ? 1 : 0;
+                if (advancedOptions->partSizeMin >= 0) av1.minPartSize = static_cast<NV_ENC_AV1_PART_SIZE>(advancedOptions->partSizeMin);
+                if (advancedOptions->partSizeMax >= 0) av1.maxPartSize = static_cast<NV_ENC_AV1_PART_SIZE>(advancedOptions->partSizeMax);
+                if (advancedOptions->av1TileCols > 0) av1.numTileColumns = static_cast<uint32_t>(advancedOptions->av1TileCols);
+                if (advancedOptions->av1TileRows > 0) av1.numTileRows = static_cast<uint32_t>(advancedOptions->av1TileRows);
+                if (advancedOptions->colorPrimaries >= 0) av1.colorPrimaries = static_cast<NV_ENC_VUI_COLOR_PRIMARIES>(advancedOptions->colorPrimaries);
+                if (advancedOptions->transferChar >= 0) av1.transferCharacteristics = static_cast<NV_ENC_VUI_TRANSFER_CHARACTERISTIC>(advancedOptions->transferChar);
+                if (advancedOptions->colorMatrix >= 0) av1.matrixCoefficients = static_cast<NV_ENC_VUI_MATRIX_COEFFS>(advancedOptions->colorMatrix);
+                if (advancedOptions->colorRange >= 0) av1.colorRange = (advancedOptions->colorRange == 1) ? 1 : 0;
+                if (advancedOptions->chromaLoc >= 0) av1.chromaSamplePosition = static_cast<uint32_t>(ClampInt(advancedOptions->chromaLoc, 0, 2));
+                if (state->hasMasteringDisplay)
+                {
+                    av1.outputMasteringDisplay = 1;
+                }
+                if (state->hasMaxCll)
+                {
+                    av1.outputMaxCll = 1;
+                }
             }
         }
         else
         {
-            state->config.encodeCodecConfig.h264Config.repeatSPSPPS = 1;
-            state->config.encodeCodecConfig.h264Config.idrPeriod = state->config.gopLength;
+            auto& h264 = state->config.encodeCodecConfig.h264Config;
+            h264.repeatSPSPPS = 1;
+            h264.idrPeriod = state->config.gopLength;
+            if (advancedOptions)
+            {
+                const bool use444 = (advancedOptions->outputCsp == 1) || (advancedOptions->profile == 4);
+                h264.chromaFormatIDC = use444 ? 3 : 1;
+                if (isLossless)
+                {
+                    h264.qpPrimeYZeroTransformBypassFlag = 1;
+                }
+                if (use444)
+                {
+                    state->config.profileGUID = NV_ENC_H264_PROFILE_HIGH_444_GUID;
+                }
+                else if (advancedOptions->profile == 1)
+                {
+                    state->config.profileGUID = NV_ENC_H264_PROFILE_BASELINE_GUID;
+                }
+                else if (advancedOptions->profile == 2)
+                {
+                    state->config.profileGUID = NV_ENC_H264_PROFILE_MAIN_GUID;
+                }
+                else if (advancedOptions->profile == 3)
+                {
+                    state->config.profileGUID = NV_ENC_H264_PROFILE_HIGH_GUID;
+                }
+                if (advancedOptions->level >= 0) h264.level = static_cast<uint32_t>(advancedOptions->level);
+                if (advancedOptions->refFrames >= 0) h264.maxNumRefFrames = static_cast<uint32_t>(advancedOptions->refFrames);
+                if (advancedOptions->bRefMode >= 0 && !isLossless) h264.useBFramesAsRef = static_cast<NV_ENC_BFRAME_REF_MODE>(advancedOptions->bRefMode);
+                if (advancedOptions->tfLevel >= 0 && !isLossless && state->config.frameIntervalP >= 5) h264.tfLevel = static_cast<NV_ENC_TEMPORAL_FILTER_LEVEL>(advancedOptions->tfLevel);
+                if (advancedOptions->cabac >= 0) h264.entropyCodingMode = (advancedOptions->cabac != 0) ? NV_ENC_H264_ENTROPY_CODING_MODE_CABAC : NV_ENC_H264_ENTROPY_CODING_MODE_CAVLC;
+                if (advancedOptions->deblock >= 0) h264.disableDeblockingFilterIDC = (advancedOptions->deblock == 0) ? 1 : 0;
+                if (advancedOptions->outputAud >= 0) h264.outputAUD = advancedOptions->outputAud != 0 ? 1 : 0;
+                if (advancedOptions->outputPicStruct >= 0) h264.outputPictureTimingSEI = advancedOptions->outputPicStruct != 0 ? 1 : 0;
+                if (advancedOptions->repeatHeaders >= 0) h264.repeatSPSPPS = advancedOptions->repeatHeaders != 0 ? 1 : 0;
+                if (advancedOptions->bluray != 0)
+                {
+                    h264.outputAUD = 1;
+                    h264.outputBufferingPeriodSEI = 1;
+                    h264.outputPictureTimingSEI = 1;
+                    h264.repeatSPSPPS = 1;
+                }
+
+                auto& vui = h264.h264VUIParameters;
+                if (advancedOptions->colorRange >= 0 || advancedOptions->videoFormat >= 0
+                    || advancedOptions->colorPrimaries >= 0 || advancedOptions->transferChar >= 0 || advancedOptions->colorMatrix >= 0)
+                {
+                    vui.videoSignalTypePresentFlag = 1;
+                    vui.videoFormat = static_cast<NV_ENC_VUI_VIDEO_FORMAT>(advancedOptions->videoFormat >= 0 ? advancedOptions->videoFormat : 5);
+                    vui.videoFullRangeFlag = (advancedOptions->colorRange == 1) ? 1 : 0;
+                    if (advancedOptions->colorPrimaries >= 0 || advancedOptions->transferChar >= 0 || advancedOptions->colorMatrix >= 0)
+                    {
+                        vui.colourDescriptionPresentFlag = 1;
+                        vui.colourPrimaries = static_cast<NV_ENC_VUI_COLOR_PRIMARIES>(advancedOptions->colorPrimaries >= 0 ? advancedOptions->colorPrimaries : 2);
+                        vui.transferCharacteristics = static_cast<NV_ENC_VUI_TRANSFER_CHARACTERISTIC>(advancedOptions->transferChar >= 0 ? advancedOptions->transferChar : 2);
+                        vui.colourMatrix = static_cast<NV_ENC_VUI_MATRIX_COEFFS>(advancedOptions->colorMatrix >= 0 ? advancedOptions->colorMatrix : 2);
+                    }
+                }
+                if (advancedOptions->chromaLoc >= 0)
+                {
+                    vui.chromaSampleLocationFlag = 1;
+                    vui.chromaSampleLocationTop = static_cast<uint32_t>(advancedOptions->chromaLoc);
+                    vui.chromaSampleLocationBot = static_cast<uint32_t>(advancedOptions->chromaLoc);
+                }
+            }
         }
 
         status = state->funcs.nvEncInitializeEncoder(state->session, &state->initParams);
@@ -2898,10 +3507,11 @@ namespace
         else
         {
             uint32_t asyncDepth = 8;
-            if (state->config.rcParams.enableLookahead && state->config.rcParams.lookaheadDepth > 0)
-            {
-                asyncDepth = std::max<uint32_t>(asyncDepth, state->config.rcParams.lookaheadDepth + 2);
-            }
+            uint32_t reorderDelay = state->config.frameIntervalP > 1 ? static_cast<uint32_t>(state->config.frameIntervalP - 1) : 0;
+            uint32_t lookahead = (state->config.rcParams.enableLookahead && state->config.rcParams.lookaheadDepth > 0)
+                ? static_cast<uint32_t>(state->config.rcParams.lookaheadDepth)
+                : 0;
+            asyncDepth = std::max<uint32_t>(asyncDepth, lookahead + reorderDelay + 4);
             asyncDepth = std::min<uint32_t>(asyncDepth, 32);
             LogLine(state, L"async depth=" + std::to_wstring(asyncDepth)
                 + L" lookahead=" + std::to_wstring(state->config.rcParams.enableLookahead)
@@ -3000,7 +3610,19 @@ namespace
             }
         }
 
-        if (!registered)
+        if (state->enableTrueHdr)
+        {
+            if (!RunTrueHdr(state, texture, slot))
+            {
+                return false;
+            }
+            registered = state->registeredTrueHdrs[slot];
+            usedBufferFormat = NV_ENC_BUFFER_FORMAT_ABGR10;
+            state->lastEncodedTrueHdrSlot = slot;
+            state->hasLastEncodedTrueHdr = true;
+            state->hasLastEncodedRgb = false;
+        }
+        else if (!registered)
         {
             if (!EnsureRgbResource(state, texture, slot))
             {
@@ -3014,6 +3636,7 @@ namespace
             usedBufferFormat = state->bufferFormat;
             state->lastEncodedRgbSlot = slot;
             state->hasLastEncodedRgb = true;
+            state->hasLastEncodedTrueHdr = false;
         }
 
         state->lastEncodedRegistered = registered;
@@ -3037,7 +3660,28 @@ namespace
 
         NV_ENC_REGISTERED_PTR registered = state->lastEncodedRegistered;
         NV_ENC_BUFFER_FORMAT usedBufferFormat = state->lastEncodedBufferFormat;
-        if (state->asyncEnabled && state->hasLastEncodedRgb
+        if (state->asyncEnabled && state->hasLastEncodedTrueHdr
+            && state->lastEncodedTrueHdrSlot < state->trueHdrTextures.size()
+            && state->trueHdrTextures[state->lastEncodedTrueHdrSlot])
+        {
+            ID3D11Texture2D* prevTex = state->trueHdrTextures[state->lastEncodedTrueHdrSlot];
+            if (slot != state->lastEncodedTrueHdrSlot)
+            {
+                if (!EnsureTrueHdrResources(state, slot))
+                {
+                    SetError(state, L"Failed to prepare TrueHDR repeat resource.");
+                    return false;
+                }
+                state->deviceContext->CopyResource(state->trueHdrTextures[slot], prevTex);
+                state->deviceContext->Flush();
+            }
+            registered = state->registeredTrueHdrs[slot];
+            usedBufferFormat = NV_ENC_BUFFER_FORMAT_ABGR10;
+            state->lastEncodedTrueHdrSlot = slot;
+            state->lastEncodedRegistered = registered;
+            state->lastEncodedBufferFormat = usedBufferFormat;
+        }
+        else if (state->asyncEnabled && state->hasLastEncodedRgb
             && state->lastEncodedRgbSlot < state->rgbTextures.size()
             && state->rgbTextures[state->lastEncodedRgbSlot])
         {
@@ -3101,6 +3745,28 @@ namespace
         {
             pic.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
             state->forceNextIdr = false;
+        }
+        if (state->codec == kCodecHevc)
+        {
+            if (state->hasMasteringDisplay)
+            {
+                pic.codecPicParams.hevcPicParams.pMasteringDisplay = &state->masteringDisplay;
+            }
+            if (state->hasMaxCll)
+            {
+                pic.codecPicParams.hevcPicParams.pMaxCll = &state->maxCll;
+            }
+        }
+        else if (state->codec == kCodecAv1)
+        {
+            if (state->hasMasteringDisplay)
+            {
+                pic.codecPicParams.av1PicParams.pMasteringDisplay = &state->masteringDisplay;
+            }
+            if (state->hasMaxCll)
+            {
+                pic.codecPicParams.av1PicParams.pMaxCll = &state->maxCll;
+            }
         }
 
         status = state->funcs.nvEncEncodePicture(state->session, &pic);
@@ -3251,6 +3917,252 @@ namespace
             state->registeredRgbs[slot] = registerRes.registeredResource;
         }
 
+        return true;
+    }
+
+    struct TrueHdrCBufferData
+    {
+        uint32_t width;
+        uint32_t height;
+        float contrast;
+        float saturation;
+        float middleGray;
+        float maxLuminance;
+        float pad0;
+        float pad1;
+    };
+
+    bool EnsureTrueHdrResources(EncoderState* state, size_t slot)
+    {
+        if (!state || !state->device)
+        {
+            return false;
+        }
+        if (!state->deviceContext)
+        {
+            state->device->GetImmediateContext(&state->deviceContext);
+            if (!state->deviceContext)
+            {
+                return false;
+            }
+        }
+
+        if (!state->trueHdrShader)
+        {
+            if (!state->d3dCompilerModule)
+            {
+                state->d3dCompilerModule = LoadLibraryExW(L"d3dcompiler_47.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+                if (!state->d3dCompilerModule)
+                {
+                    SetError(state, L"TrueHDR: d3dcompiler_47.dll not found.");
+                    return false;
+                }
+            }
+            using PfnD3DCompile = HRESULT(WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*, ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
+            auto compileFn = reinterpret_cast<PfnD3DCompile>(GetProcAddress(state->d3dCompilerModule, "D3DCompile"));
+            if (!compileFn)
+            {
+                SetError(state, L"TrueHDR: D3DCompile entry point not found.");
+                return false;
+            }
+
+            static const char kTrueHdrHlsl[] = R"(
+cbuffer Params : register(b0)
+{
+    uint Width;
+    uint Height;
+    float Contrast;
+    float Saturation;
+    float MiddleGray;
+    float MaxLuminance;
+    float Pad0;
+    float Pad1;
+};
+
+Texture2D<float4> SrcTex : register(t0);
+RWTexture2D<unorm float4> DstTex : register(u0);
+
+float3 SrgbToLinear(float3 c)
+{
+    float3 lo = c / 12.92;
+    float3 hi = pow(max((c + 0.055) / 1.055, 0.0), 2.4);
+    return lerp(lo, hi, step(0.04045, c));
+}
+
+float3 LinearToPQ(float3 nits)
+{
+    float3 y = saturate(nits / 10000.0);
+    const float m1 = 0.1593017578125;
+    const float m2 = 78.84375;
+    const float c1 = 0.8359375;
+    const float c2 = 18.8515625;
+    const float c3 = 18.6875;
+    float3 ym1 = pow(max(y, 0.0), m1);
+    return pow(saturate((c1 + c2 * ym1) / (1.0 + c3 * ym1)), m2);
+}
+
+[numthreads(16, 16, 1)]
+void main(uint3 dtid : SV_DispatchThreadID)
+{
+    if (dtid.x >= Width || dtid.y >= Height) return;
+    float3 srgb = saturate(SrcTex.Load(int3(dtid.xy, 0)).rgb);
+    float3 lin709 = SrgbToLinear(srgb);
+
+    float luma = max(dot(lin709, float3(0.2126, 0.7152, 0.0722)), 1e-6);
+    float pivot = clamp(MiddleGray * 0.41, 0.05, 0.5);
+    float targetLuma = pow(luma / pivot, Contrast) * pivot;
+    float3 graded = lin709 * (targetLuma / luma);
+    float gradedLuma = max(dot(graded, float3(0.2126, 0.7152, 0.0722)), 1e-6);
+    graded = max(lerp(gradedLuma.xxx, graded, Saturation), 0.0);
+
+    float sdrWhite = 203.0 * clamp(MiddleGray / 0.44, 0.5, 2.0);
+    float peak = max(MaxLuminance, sdrWhite);
+    float boost = (peak / sdrWhite) - 1.0;
+    float hlWeight = smoothstep(0.35, 1.0, saturate(gradedLuma)) * pow(saturate(gradedLuma), 1.5);
+    float hdrLumaNits = min(sdrWhite * gradedLuma * (1.0 + boost * hlWeight), peak);
+    float3 nits709 = graded * (hdrLumaNits / max(gradedLuma, 1e-6));
+
+    // Rec.709 -> Rec.2020 (ITU-R BT.2087)
+    float3 nits2020;
+    nits2020.r = 0.6274040 * nits709.r + 0.3292820 * nits709.g + 0.0433136 * nits709.b;
+    nits2020.g = 0.0690970 * nits709.r + 0.9195400 * nits709.g + 0.0113612 * nits709.b;
+    nits2020.b = 0.0163916 * nits709.r + 0.0880132 * nits709.g + 0.8955950 * nits709.b;
+    nits2020 = max(nits2020, 0.0);
+
+    float3 pq = LinearToPQ(nits2020);
+    DstTex[dtid.xy] = float4(saturate(pq), 1.0);
+}
+)";
+            ID3DBlob* shaderBlob = nullptr;
+            ID3DBlob* errorBlob = nullptr;
+            HRESULT hr = compileFn(kTrueHdrHlsl, sizeof(kTrueHdrHlsl) - 1, "TrueHdrCS", nullptr, nullptr, "main", "cs_5_0", D3DCOMPILE_OPTIMIZATION_LEVEL3, 0, &shaderBlob, &errorBlob);
+            if (errorBlob) errorBlob->Release();
+            if (FAILED(hr) || !shaderBlob)
+            {
+                if (shaderBlob) shaderBlob->Release();
+                SetError(state, L"TrueHDR: failed to compile HLSL compute shader.");
+                return false;
+            }
+            hr = state->device->CreateComputeShader(shaderBlob->GetBufferPointer(), shaderBlob->GetBufferSize(), nullptr, &state->trueHdrShader);
+            shaderBlob->Release();
+            if (FAILED(hr) || !state->trueHdrShader)
+            {
+                SetError(state, L"TrueHDR: CreateComputeShader failed.");
+                return false;
+            }
+        }
+
+        if (!state->trueHdrCBuffer)
+        {
+            D3D11_BUFFER_DESC cbDesc{};
+            cbDesc.ByteWidth = sizeof(TrueHdrCBufferData);
+            cbDesc.Usage = D3D11_USAGE_DEFAULT;
+            cbDesc.BindFlags = D3D11_BIND_CONSTANT_BUFFER;
+            TrueHdrCBufferData initData{};
+            initData.width = static_cast<uint32_t>(state->width);
+            initData.height = static_cast<uint32_t>(state->height);
+            initData.contrast = static_cast<float>(state->trueHdrContrast) / 100.0f;
+            initData.saturation = static_cast<float>(state->trueHdrSaturation) / 100.0f;
+            initData.middleGray = static_cast<float>(state->trueHdrMiddleGray) / 100.0f;
+            initData.maxLuminance = static_cast<float>(state->trueHdrMaxLuminance);
+            D3D11_SUBRESOURCE_DATA sub{ &initData, 0, 0 };
+            if (FAILED(state->device->CreateBuffer(&cbDesc, &sub, &state->trueHdrCBuffer)) || !state->trueHdrCBuffer)
+            {
+                SetError(state, L"TrueHDR: CreateBuffer failed.");
+                return false;
+            }
+        }
+
+        if (state->trueHdrTextures.size() <= slot)
+        {
+            state->trueHdrTextures.resize(slot + 1, nullptr);
+            state->trueHdrUavs.resize(slot + 1, nullptr);
+            state->registeredTrueHdrs.resize(slot + 1, nullptr);
+        }
+
+        if (!state->trueHdrTextures[slot])
+        {
+            D3D11_TEXTURE2D_DESC desc{};
+            desc.Width = static_cast<UINT>(state->width);
+            desc.Height = static_cast<UINT>(state->height);
+            desc.MipLevels = 1;
+            desc.ArraySize = 1;
+            desc.Format = DXGI_FORMAT_R10G10B10A2_UNORM;
+            desc.SampleDesc.Count = 1;
+            desc.Usage = D3D11_USAGE_DEFAULT;
+            desc.BindFlags = D3D11_BIND_UNORDERED_ACCESS | D3D11_BIND_SHADER_RESOURCE;
+            if (FAILED(state->device->CreateTexture2D(&desc, nullptr, &state->trueHdrTextures[slot])) || !state->trueHdrTextures[slot])
+            {
+                SetError(state, L"TrueHDR: CreateTexture2D (R10G10B10A2_UNORM) failed.");
+                return false;
+            }
+            if (FAILED(state->device->CreateUnorderedAccessView(state->trueHdrTextures[slot], nullptr, &state->trueHdrUavs[slot])) || !state->trueHdrUavs[slot])
+            {
+                SetError(state, L"TrueHDR: CreateUnorderedAccessView failed.");
+                return false;
+            }
+        }
+
+        if (!state->registeredTrueHdrs[slot])
+        {
+            NV_ENC_REGISTER_RESOURCE registerRes{};
+            registerRes.version = NV_ENC_REGISTER_RESOURCE_VER;
+            registerRes.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
+            registerRes.resourceToRegister = state->trueHdrTextures[slot];
+            registerRes.width = state->width;
+            registerRes.height = state->height;
+            registerRes.bufferFormat = NV_ENC_BUFFER_FORMAT_ABGR10;
+            registerRes.bufferUsage = NV_ENC_INPUT_IMAGE;
+            auto status = state->funcs.nvEncRegisterResource(state->session, &registerRes);
+            if (!CheckStatus(state, status, L"nvEncRegisterResource (TrueHDR ABGR10) failed"))
+            {
+                return false;
+            }
+            state->registeredTrueHdrs[slot] = registerRes.registeredResource;
+        }
+        return true;
+    }
+
+    bool RunTrueHdr(EncoderState* state, ID3D11Texture2D* srcTexture, size_t slot)
+    {
+        if (!EnsureTrueHdrResources(state, slot))
+        {
+            return false;
+        }
+        ID3D11ShaderResourceView* srv = nullptr;
+        D3D11_TEXTURE2D_DESC srcDesc{};
+        srcTexture->GetDesc(&srcDesc);
+        ID3D11Texture2D* srvSource = srcTexture;
+        if ((srcDesc.BindFlags & D3D11_BIND_SHADER_RESOURCE) == 0)
+        {
+            if (!EnsureRgbResource(state, srcTexture, slot))
+            {
+                SetError(state, L"TrueHDR: failed to prepare SRV copy texture.");
+                return false;
+            }
+            state->deviceContext->CopyResource(state->rgbTextures[slot], srcTexture);
+            srvSource = state->rgbTextures[slot];
+        }
+        if (FAILED(state->device->CreateShaderResourceView(srvSource, nullptr, &srv)) || !srv)
+        {
+            SetError(state, L"TrueHDR: CreateShaderResourceView failed.");
+            return false;
+        }
+
+        ID3D11UnorderedAccessView* uav = state->trueHdrUavs[slot];
+        ID3D11Buffer* cb = state->trueHdrCBuffer;
+        state->deviceContext->CSSetShader(state->trueHdrShader, nullptr, 0);
+        state->deviceContext->CSSetConstantBuffers(0, 1, &cb);
+        state->deviceContext->CSSetShaderResources(0, 1, &srv);
+        state->deviceContext->CSSetUnorderedAccessViews(0, 1, &uav, nullptr);
+        state->deviceContext->Dispatch(static_cast<UINT>((state->width + 15) / 16), static_cast<UINT>((state->height + 15) / 16), 1);
+
+        ID3D11ShaderResourceView* nullSrv = nullptr;
+        ID3D11UnorderedAccessView* nullUav = nullptr;
+        state->deviceContext->CSSetShaderResources(0, 1, &nullSrv);
+        state->deviceContext->CSSetUnorderedAccessViews(0, 1, &nullUav, nullptr);
+        state->deviceContext->Flush();
+        srv->Release();
         return true;
     }
 
@@ -3425,6 +4337,14 @@ namespace
                 {
                     state->sampleOffsets.push_back(offset);
                     state->sampleSizes.push_back(static_cast<uint32_t>(sample.data.size()));
+                    if (sample.pts >= 0)
+                    {
+                        state->samplePts.push_back(sample.pts);
+                    }
+                    else
+                    {
+                        state->samplePts.push_back(static_cast<int64_t>(state->sampleSizes.size() - 1));
+                    }
                     if (sample.keyframe)
                     {
                         state->syncSamples.push_back(static_cast<uint32_t>(state->sampleSizes.size()));
@@ -3456,7 +4376,7 @@ namespace
         LogLine(state, L"writer thread stopped");
     }
 
-    bool EnqueueSample(EncoderState* state, std::vector<uint8_t>&& payload, bool keyframe, bool isAudio, uint32_t audioDuration)
+    bool EnqueueSample(EncoderState* state, std::vector<uint8_t>&& payload, bool keyframe, bool isAudio, uint32_t audioDuration, int64_t pts)
     {
         if (!state || payload.empty())
         {
@@ -3478,7 +4398,7 @@ namespace
                 return false;
             }
             state->sampleQueueBytes += sz;
-            state->sampleQueue.push_back({ std::move(payload), keyframe, isAudio, audioDuration });
+            state->sampleQueue.push_back({ std::move(payload), keyframe, isAudio, audioDuration, pts });
         }
         state->writerCv.notify_one();
         return true;
@@ -3526,7 +4446,7 @@ void* NvencCreateWithOptions(ID3D11Device* device, int width, int height, int fp
     OpenLog(state);
     LogLine(state, L"create encoder (NVEncC command line mode)");
 
-    if (options->version != 1 || options->size < static_cast<int>(sizeof(NvencEncoderOptions)))
+    if (options->version != 2 || options->size < static_cast<int>(sizeof(NvencEncoderOptions)))
     {
         SetError(state, L"NVEncC option structure version mismatch. Reinstall the plug-in.");
         return state;
@@ -3586,7 +4506,7 @@ int NvencEncodeRepeat(void* handle)
 int NvencWriteAudio(void* handle, const float* samples, int sampleCount, int sampleRate, int channels)
 {
     auto* state = reinterpret_cast<EncoderState*>(handle);
-    if (!state || !samples || sampleCount <= 0)
+    if (!state || !samples || sampleCount <= 0 || state->audioDisable)
     {
         return 1;
     }
@@ -3716,6 +4636,15 @@ void NvencDestroy(void* handle)
             }
         }
         state->registeredRgbs.clear();
+        for (auto& reg : state->registeredTrueHdrs)
+        {
+            if (reg)
+            {
+                state->funcs.nvEncUnregisterResource(state->session, reg);
+                reg = nullptr;
+            }
+        }
+        state->registeredTrueHdrs.clear();
         state->lastEncodedRegistered = nullptr;
         if (state->registeredNv12)
         {
@@ -3769,6 +4698,39 @@ void NvencDestroy(void* handle)
         }
     }
     state->rgbTextures.clear();
+    for (auto& uav : state->trueHdrUavs)
+    {
+        if (uav)
+        {
+            uav->Release();
+            uav = nullptr;
+        }
+    }
+    state->trueHdrUavs.clear();
+    for (auto& tex : state->trueHdrTextures)
+    {
+        if (tex)
+        {
+            tex->Release();
+            tex = nullptr;
+        }
+    }
+    state->trueHdrTextures.clear();
+    if (state->trueHdrCBuffer)
+    {
+        state->trueHdrCBuffer->Release();
+        state->trueHdrCBuffer = nullptr;
+    }
+    if (state->trueHdrShader)
+    {
+        state->trueHdrShader->Release();
+        state->trueHdrShader = nullptr;
+    }
+    if (state->d3dCompilerModule)
+    {
+        FreeLibrary(state->d3dCompilerModule);
+        state->d3dCompilerModule = nullptr;
+    }
     if (state->nv12Texture)
     {
         state->nv12Texture->Release();
@@ -3860,7 +4822,7 @@ void* NvencPacketEncoderCreateWithOptions(ID3D11Device* device, int width, int h
     state->logEnabled = enableDebugLog != 0;
     state->mp4Finalized = true;
 
-    if (options->version != 1 || options->size < static_cast<int>(sizeof(NvencEncoderOptions)))
+    if (options->version != 2 || options->size < static_cast<int>(sizeof(NvencEncoderOptions)))
     {
         SetError(state, L"NVEncC option structure version mismatch. Reinstall the plug-in.");
         return state;
@@ -3926,6 +4888,11 @@ int NvencPacketEncoderGetCodecPrivate(void* handle, uint8_t* buffer, uint32_t ca
 
 void* NvencMp4MuxerCreate(int width, int height, int fps, int codec, int enableDebugLog, const wchar_t* outputPath)
 {
+    return NvencMp4MuxerCreateWithOptions(width, height, fps, codec, enableDebugLog, outputPath, nullptr);
+}
+
+void* NvencMp4MuxerCreateWithOptions(int width, int height, int fps, int codec, int enableDebugLog, const wchar_t* outputPath, const NvencEncoderOptions* options)
+{
     if (!outputPath)
     {
         return nullptr;
@@ -3940,6 +4907,16 @@ void* NvencMp4MuxerCreate(int width, int height, int fps, int codec, int enableD
     state->logEnabled = enableDebugLog != 0;
     OpenLog(state);
     LogLine(state, L"create mp4 muxer (multi-session)");
+
+    if (options)
+    {
+        if (options->version != 2 || options->size < static_cast<int>(sizeof(NvencEncoderOptions)))
+        {
+            SetError(state, L"NVEncC option structure version mismatch. Reinstall the plug-in.");
+            return state;
+        }
+        ApplyMuxerOptions(state, options);
+    }
 
     std::vector<uint8_t> empty;
     if (!InitializeMp4Writer(state, codec, empty))
@@ -3966,6 +4943,11 @@ int NvencMp4MuxerSetCodecPrivate(void* handle, const uint8_t* data, uint32_t siz
 
 int NvencMp4MuxerWriteVideoPacket(void* handle, const uint8_t* data, uint32_t size, int isKeyframe)
 {
+    return NvencMp4MuxerWriteVideoPacketWithPts(handle, data, size, isKeyframe, -1);
+}
+
+int NvencMp4MuxerWriteVideoPacketWithPts(void* handle, const uint8_t* data, uint32_t size, int isKeyframe, int64_t ptsFrameIndex)
+{
     auto* state = reinterpret_cast<EncoderState*>(handle);
     if (!state || !data || size == 0)
     {
@@ -3980,7 +4962,7 @@ int NvencMp4MuxerWriteVideoPacket(void* handle, const uint8_t* data, uint32_t si
         return 0;
     }
     std::vector<uint8_t> payload(data, data + size);
-    return EnqueueSample(state, std::move(payload), isKeyframe != 0, false, 0) ? 1 : 0;
+    return EnqueueSample(state, std::move(payload), isKeyframe != 0, false, 0, ptsFrameIndex) ? 1 : 0;
 }
 
 int NvencMp4MuxerFinalize(void* handle)
