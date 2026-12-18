@@ -2027,9 +2027,10 @@ namespace
                     break;
                 }
                 leadingZero++;
-                if (leadingZero > 31)
+                if (leadingZero >= 32)
                 {
-                    return false;
+                    value = 0xFFFFFFFFu;
+                    return true;
                 }
             }
             if (leadingZero == 0)
@@ -2088,9 +2089,11 @@ namespace
         uint8_t highBitdepth = 0;
         if (!reader.ReadBit(highBitdepth)) return false;
         uint8_t twelveBit = 0;
+        uint8_t bitDepth = highBitdepth ? 10 : 8;
         if (seqProfile == 2 && highBitdepth)
         {
             if (!reader.ReadBit(twelveBit)) return false;
+            bitDepth = twelveBit ? 12 : 10;
         }
         uint8_t monoChrome = 0;
         if (seqProfile == 1)
@@ -2104,59 +2107,90 @@ namespace
 
         uint8_t colorDescriptionPresent = 0;
         if (!reader.ReadBit(colorDescriptionPresent)) return false;
+        uint32_t colorPrimaries = 2;          // CP_UNSPECIFIED
+        uint32_t transferCharacteristics = 2; // TC_UNSPECIFIED
+        uint32_t matrixCoefficients = 2;      // MC_UNSPECIFIED
         if (colorDescriptionPresent)
         {
-            uint32_t ignored = 0;
-            if (!reader.ReadBits(ignored, 8)) return false;
-            if (!reader.ReadBits(ignored, 8)) return false;
-            if (!reader.ReadBits(ignored, 8)) return false;
+            if (!reader.ReadBits(colorPrimaries, 8)) return false;
+            if (!reader.ReadBits(transferCharacteristics, 8)) return false;
+            if (!reader.ReadBits(matrixCoefficients, 8)) return false;
         }
-
-        uint8_t colorRange = 0;
-        if (!reader.ReadBit(colorRange)) return false;
 
         uint8_t subsamplingX = 1;
         uint8_t subsamplingY = 1;
         uint8_t chromaSamplePosition = 0;
         if (monoChrome)
         {
+            uint8_t colorRange = 0;
+            if (!reader.ReadBit(colorRange)) return false;
             subsamplingX = 1;
             subsamplingY = 1;
             chromaSamplePosition = 0;
+            info.highBitdepth = highBitdepth;
+            info.twelveBit = twelveBit;
+            info.monoChrome = monoChrome;
+            info.subsamplingX = subsamplingX;
+            info.subsamplingY = subsamplingY;
+            info.chromaSamplePosition = chromaSamplePosition;
+            return true;
         }
-        else if (seqProfile == 0)
+        else if (colorPrimaries == 1 && transferCharacteristics == 13 && matrixCoefficients == 0)
         {
-            subsamplingX = 1;
-            subsamplingY = 1;
-        }
-        else if (seqProfile == 1)
-        {
+            // CP_BT_709, TC_SRGB, MC_IDENTITY (sRGB)
             subsamplingX = 0;
             subsamplingY = 0;
+            chromaSamplePosition = 0;
         }
         else
         {
-            if (!reader.ReadBit(subsamplingX)) return false;
-            if (subsamplingX)
+            uint8_t colorRange = 0;
+            if (!reader.ReadBit(colorRange)) return false;
+            if (seqProfile == 0)
             {
-                if (!reader.ReadBit(subsamplingY)) return false;
+                subsamplingX = 1;
+                subsamplingY = 1;
+            }
+            else if (seqProfile == 1)
+            {
+                subsamplingX = 0;
+                subsamplingY = 0;
             }
             else
             {
-                subsamplingY = 0;
+                if (bitDepth == 12)
+                {
+                    if (!reader.ReadBit(subsamplingX)) return false;
+                    if (subsamplingX)
+                    {
+                        if (!reader.ReadBit(subsamplingY)) return false;
+                    }
+                    else
+                    {
+                        subsamplingY = 0;
+                    }
+                }
+                else
+                {
+                    subsamplingX = 1;
+                    subsamplingY = 0;
+                }
+            }
+
+            if (subsamplingX && subsamplingY)
+            {
+                uint32_t tmp = 0;
+                if (!reader.ReadBits(tmp, 2)) return false;
+                chromaSamplePosition = static_cast<uint8_t>(tmp);
+            }
+            else
+            {
+                chromaSamplePosition = 0;
             }
         }
 
-        if (subsamplingX && subsamplingY)
-        {
-            uint32_t tmp = 0;
-            if (!reader.ReadBits(tmp, 2)) return false;
-            chromaSamplePosition = static_cast<uint8_t>(tmp);
-        }
-        else
-        {
-            chromaSamplePosition = 0;
-        }
+        uint8_t separateUvDeltaQ = 0;
+        if (!reader.ReadBit(separateUvDeltaQ)) return false;
 
         info.highBitdepth = highBitdepth;
         info.twelveBit = twelveBit;
@@ -2201,11 +2235,15 @@ namespace
             if (timingInfoPresent)
             {
                 if (!ParseTimingInfo(reader)) return false;
+                if (!reader.ReadBit(decoderModelInfoPresent)) return false;
+                if (decoderModelInfoPresent)
+                {
+                    if (!ParseDecoderModelInfo(reader, bufferDelayLengthMinus1)) return false;
+                }
             }
-            if (!reader.ReadBit(decoderModelInfoPresent)) return false;
-            if (decoderModelInfoPresent)
+            else
             {
-                if (!ParseDecoderModelInfo(reader, bufferDelayLengthMinus1)) return false;
+                decoderModelInfoPresent = 0;
             }
             if (!reader.ReadBit(initialDisplayDelayPresent)) return false;
 
@@ -2307,11 +2345,15 @@ namespace
             uint8_t seqChooseScreenContentTools = 0;
             if (!reader.ReadBit(seqChooseScreenContentTools)) return false;
             uint8_t seqForceScreenContentTools = 0;
-            if (!seqChooseScreenContentTools)
+            if (seqChooseScreenContentTools)
+            {
+                seqForceScreenContentTools = 2; // SELECT_SCREEN_CONTENT_TOOLS
+            }
+            else
             {
                 if (!reader.ReadBit(seqForceScreenContentTools)) return false;
             }
-            if (seqForceScreenContentTools)
+            if (seqForceScreenContentTools > 0)
             {
                 uint8_t seqChooseIntegerMv = 0;
                 if (!reader.ReadBit(seqChooseIntegerMv)) return false;
@@ -2415,7 +2457,11 @@ namespace
         }
         if (!obu.hasSizeField)
         {
-            return false;
+            obu.sizeFieldBytes = 0;
+            obu.payloadSize = size - cursor;
+            obu.totalSize = size - offset;
+            obu.payload = data + cursor;
+            return true;
         }
         uint64_t payloadSize = 0;
         size_t sizeFieldStart = cursor;
@@ -2441,40 +2487,6 @@ namespace
             return false;
         }
 
-        uint8_t firstHeader = data[0];
-        bool firstHasSize = ((firstHeader >> 1) & 0x01) != 0;
-        bool firstExt = ((firstHeader >> 2) & 0x01) != 0;
-        if (!firstHasSize)
-        {
-            size_t headerSize = 1 + (firstExt ? 1 : 0);
-            if (size <= headerSize)
-            {
-                return false;
-            }
-            uint8_t type = (firstHeader >> 3) & 0x0F;
-            const uint8_t* payload = data + headerSize;
-            size_t payloadSize = size - headerSize;
-            if (type != 1)
-            {
-                return false;
-            }
-            if (!ParseAv1SequenceHeader(payload, payloadSize, info))
-            {
-                return false;
-            }
-
-            outObu.clear();
-            uint8_t header = static_cast<uint8_t>((firstHeader | 0x02) & 0xFE);
-            outObu.push_back(header);
-            if (firstExt)
-            {
-                outObu.push_back(data[1]);
-            }
-            WriteLeb128(outObu, payloadSize);
-            outObu.insert(outObu.end(), payload, payload + payloadSize);
-            return true;
-        }
-
         size_t offset = 0;
         while (offset < size)
         {
@@ -2489,7 +2501,22 @@ namespace
                 {
                     return false;
                 }
-                outObu.assign(data + offset, data + offset + obu.totalSize);
+                if (obu.hasSizeField)
+                {
+                    outObu.assign(data + offset, data + offset + obu.totalSize);
+                }
+                else
+                {
+                    outObu.clear();
+                    uint8_t header = static_cast<uint8_t>((obu.headerByte | 0x02) & 0xFE);
+                    outObu.push_back(header);
+                    if (obu.extensionFlag)
+                    {
+                        outObu.push_back(obu.extensionByte);
+                    }
+                    WriteLeb128(outObu, obu.payloadSize);
+                    outObu.insert(outObu.end(), obu.payload, obu.payload + obu.payloadSize);
+                }
                 return true;
             }
             offset += obu.totalSize;
@@ -2981,6 +3008,7 @@ namespace
         Av1SequenceHeaderInfo info{};
         if (!ExtractAv1SequenceHeaderObu(buffer.data(), outSize, seqObu, info))
         {
+            LogLine(state, L"ExtractAv1SequenceHeaderObu failed in TryInitAv1CodecPrivate");
             return true;
         }
 
